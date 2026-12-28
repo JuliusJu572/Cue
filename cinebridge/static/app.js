@@ -2972,7 +2972,10 @@
     environment:
       - TZ=Asia/Shanghai
     volumes:
-      - ./cue-data:/data`;
+      - cue-data:/data
+
+volumes:
+  cue-data:`;
 
   function renderSettingsDialog({ openAdvanced = false } = {}) {
     const d = state.data;
@@ -2983,11 +2986,11 @@
           <button type="button" class="icon-close" data-action="close-dialog" aria-label="关闭">×</button>
         </div>
         <div class="dialog-body">
-          <section class="setting-group">
-            <p class="step-desc" style="margin-top:0;">当前公开体验站已开放 3D 海报舞台与全网 4K 搜片复制磁力。为保障账号绝对安全，<strong>115 网盘扫码与豆瓣 24 小时自动入库</strong>仅在你自己的设备上运行，所有凭据加密保存在你本地。</p>
+          <section class="setting-group" style="padding-bottom:12px;">
+            <p class="step-desc" style="margin:0;">公开体验站已开放 3D 海报舞台与 4K 搜片复制磁力。<strong>115 扫码与豆瓣 24 小时自动入库</strong>仅在你自己的设备上运行，凭据 100% 加密保存在本地。</p>
           </section>
 
-          <section class="setting-group">
+          <section class="setting-group" style="padding:12px 0;">
             <div class="setting-head">
               <h3 class="setting-title">方式一 · Mac / Linux 一行启动（免装 Docker 与 Python）</h3>
             </div>
@@ -2995,10 +2998,9 @@
               <input class="input" type="text" readonly value="${esc(DEMO_CMD_MAC)}" aria-label="Mac 安装命令" />
               <button type="button" class="primary btn-sm" data-action="copy-deploy-cmd" data-cmd="mac">复制命令</button>
             </div>
-            <p class="help">打开「终端」粘贴回车，约 20 秒自动配齐独立环境并弹出网页。</p>
           </section>
 
-          <section class="setting-group">
+          <section class="setting-group" style="padding:12px 0;">
             <div class="setting-head">
               <h3 class="setting-title">方式二 · Windows 一行启动（PowerShell 免配环境）</h3>
             </div>
@@ -3006,19 +3008,17 @@
               <input class="input" type="text" readonly value="${esc(DEMO_CMD_WIN)}" aria-label="Windows 安装命令" />
               <button type="button" class="primary btn-sm" data-action="copy-deploy-cmd" data-cmd="win">复制命令</button>
             </div>
-            <p class="help">打开 PowerShell 粘贴回车即可；也可在 GitHub 下载压缩包双击 <code>Cue-Windows启动.bat</code>。</p>
           </section>
 
-          <section class="setting-group">
+          <section class="setting-group" style="padding:12px 0;">
             <div class="setting-head">
-              <h3 class="setting-title">方式三 · 飞牛 NAS（fnOS，推荐 24 小时挂机）</h3>
+              <h3 class="setting-title">方式三 · 飞牛 NAS（fnOS · Docker → Compose 直接粘贴启动）</h3>
               <button type="button" class="primary btn-sm" data-action="copy-deploy-cmd" data-cmd="fnos">复制 Compose</button>
             </div>
-            <p class="help" style="margin-top:0;">打开飞牛「Docker → Compose → 新增项目」，无需下载源码，直接粘贴并启动（国内家庭宽带直连免代理）：</p>
-            <pre class="input" style="white-space:pre;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.5;padding:10px 12px;margin:8px 0 0;">${esc(DEMO_CMD_FNOS)}</pre>
+            <pre class="input" style="white-space:pre;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;line-height:1.42;padding:8px 12px;margin:6px 0 0;">${esc(DEMO_CMD_FNOS)}</pre>
           </section>
 
-          <section class="setting-group" style="border-bottom:none;padding-bottom:4px;">
+          <section class="setting-group" style="border-bottom:none;padding:10px 0 2px;">
             <div class="btn-row">
               <a class="secondary btn-sm" href="https://github.com/Mukicheung/Cue" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">访问 GitHub 开源仓库 (Mukicheung/Cue) ›</a>
             </div>
