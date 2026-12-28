@@ -3222,6 +3222,7 @@
           <button type="button" class="text-link muted" data-action="setup-skip">返回海报舞台 ›</button>
           <button type="button" class="primary" id="setup-finish-btn" data-action="setup-finish">${is115 ? (drive ? "完成并进入 Cue" : "扫码后点击完成") : "进入 Cue"}</button>
         </div>
+        <p class="help" style="margin:14px 4px 0;opacity:0.65;font-size:12px;line-height:1.55;text-align:center;">免责声明：Cue 仅为开源本地媒体库自动化管理工具，不存储或传播任何音视频文件，仅供个人技术学习与管理合法享有版权的内容，请支持正版。</p>
       </div>
     `;
 
@@ -3672,6 +3673,7 @@ volumes:
             </div>
           </div>
         </details>
+        <p class="help" style="margin:16px 0 2px;opacity:0.62;font-size:12px;line-height:1.55;">免责声明：Cue 仅为开源本地媒体库自动化管理工具，不存储或传播任何音视频文件，仅供个人技术学习与管理合法享有版权的内容，严禁用于商业或侵权用途，请支持正版。</p>
       </div>
     `;
     if (draftSnap) {
