@@ -21,13 +21,13 @@ run_cue() {
   elif [[ -f "$SCRIPT_DIR/install.sh" ]]; then
     bash "$SCRIPT_DIR/install.sh" "$@"
   else
-    curl -fsSL "${MIRROR_BASE}/install.sh" | bash
+    curl -fsSL --connect-timeout 8 --max-time 30 "${MIRROR_BASE}/install.sh" | bash -s -- "$@"
   fi
 }
 
 if ! run_cue "$@"; then
   echo ""
-  echo "启动遇到问题，请检查网络连接后重试。"
+  echo "启动遇到问题，请查看上方提示或检查网络连接后重试。"
   read -r -p "按回车键退出..."
   exit 1
 fi

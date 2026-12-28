@@ -12,21 +12,37 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from starlette.requests import ClientDisconnect
 
 from . import __version__
 from .cd2 import CD2
 from .connectors import (
+    _split_bilingual_segment,
     choose_candidate,
     extract_douban_user_id,
     fetch_poster,
     is_valid_douban_uid,
     parse_release,
 )
-from .core import Store, acquire_instance_lock, clean_folder_title, magnet_hash, torrent_magnet
+from .core import (
+    VIEWER_IP_CTX,
+    Store,
+    acquire_instance_lock,
+    clean_folder_title,
+    detect_lan_ip,
+    extract_viewer_ip,
+    is_safe_user_error,
+    is_trusted_proxy_ip,
+    magnet_hash,
+    normalize_cloud_path,
+    normalize_magnet,
+    torrent_magnet,
+)
 from .engine import DEFAULT_PUBLIC_GATEWAY, DRIVE_KINDS, Engine
 from .p115 import P115Direct, qr_image, qr_poll, qr_start
 
@@ -38,21 +54,52 @@ class DemoModeBlocked(Exception):
 _UI_NOISE_RE = re.compile(
     r"^(?:\d{1,2}:\d{2}|\d{1,3}%|4G|5G|LTE|Wi-?Fi|中国移动|中国联通|中国电信|"
     r"想看|看过|在看|豆瓣评分|豆瓣电影|选集|简介|评论|弹幕|关注|已关注|收藏|分享|转发|点赞|"
-    r"展开|收起|打开\s*App|立即观看|全屏|倍速|高清|超清|蓝光|搜索|返回|首页|我的|设置)$",
+    r"展开|收起|打开\s*App|立即观看|全屏|倍速|高清|超清|蓝光|搜索|返回|首页|我的|设置|"
+    r"IMAX|HDR|HDR10\+?|Dolby\s*Vision|杜比视界|杜比全景声|预告|预告片|演职员|剧照|短评|影评)$",
     re.I,
 )
+_NUMERIC_TITLE_RE = re.compile(r"^(?:(?:18|19|20)\d{2}|\d{1,3}(?:-\d{1,3}){1,2}|300|24|9)$")
+
+
+def _looks_like_binary_media(raw_bytes: bytes, content_type: str = "") -> bool:
+    ct = (content_type or "").split(";")[0].strip().lower()
+    if ct.startswith(("image/", "video/", "audio/")) or ct == "application/octet-stream":
+        return True
+    head = raw_bytes[:32]
+    if not head:
+        return False
+    if head.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"BM")):
+        return True
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return True
+    if len(head) >= 12 and head[4:8] == b"ftyp" and head[8:12] in (
+        b"heic",
+        b"heix",
+        b"mif1",
+        b"msf1",
+        b"avif",
+    ):
+        return True
+    return b"\x00" in raw_bytes[:512]
 
 
 def extract_shortcut_candidates(query: str = "", text: str = "") -> list[str]:
     candidates: list[str] = []
     seen: set[str] = set()
 
-    def _push(val: str) -> None:
+    def _push(val: str, trusted: bool = False) -> None:
         s = re.sub(r"\s+", " ", (val or "")).strip(" \t\r\n·•|/-_—:：\"'“”‘’《》【】[]()")
-        if not (1 <= len(s) <= 36):
+        if not (1 <= len(s) <= 64):
             return
-        if re.fullmatch(r"[\d\W_]+", s) or _UI_NOISE_RE.fullmatch(s):
+        if _UI_NOISE_RE.fullmatch(s):
             return
+        if re.fullmatch(r"[\d\W_]+", s):
+            if not re.search(r"\d", s):
+                return
+            if re.fullmatch(r"\d{1,2}:\d{2}(?::\d{2})?|\d{1,3}%", s):
+                return
+            if not (trusted or _NUMERIC_TITLE_RE.fullmatch(s)):
+                return
         low = s.lower()
         if low.startswith(("content-type", "content-disposition", "--boundary", "boundary=")):
             return
@@ -67,19 +114,32 @@ def extract_shortcut_candidates(query: str = "", text: str = "") -> list[str]:
             candidates.append(s)
 
     if query and query.strip():
-        for m in re.finditer(r"《([^《》]{1,36})》", query):
-            _push(m.group(1))
-        _push(query.strip())
+        for m in re.finditer(r"《([^《》]{1,64})》", query):
+            _push(m.group(1), trusted=True)
+        _push(query.strip(), trusted=True)
 
     raw_text = (text or "").strip()
     if raw_text:
-        for m in re.finditer(r"《([^《》]{1,36})》", raw_text):
-            _push(m.group(1))
+        for m in re.finditer(r"《([^《》]{1,64})》", raw_text):
+            _push(m.group(1), trusted=True)
         lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
         for ln in lines:
             clean_ln = re.sub(r"\s*[（(](?:19|20)\d{2}[)）]\s*$", "", ln).strip()
+            if re.match(r"^(?:19|20)\d{2}\s*[/|｜]", clean_ln):
+                continue
             clean_ln = re.split(r"\s+[|｜/]\s+|\s+豆瓣\s*\d", clean_ln)[0].strip()
-            if 2 <= len(clean_ln) <= 24 and not re.search(r"[。！？；，,]{2,}|@\w+", clean_ln):
+            if re.search(r"[。！？；，,]{2,}|@\w+", clean_ln):
+                continue
+            bilingual_pairs = _split_bilingual_segment(clean_ln)
+            if bilingual_pairs:
+                zh_p, en_p = bilingual_pairs[0]
+                if 1 <= len(zh_p) <= 28:
+                    _push(zh_p)
+                if 2 <= len(en_p) <= 60:
+                    _push(en_p)
+            if 2 <= len(clean_ln) <= 36 or (
+                len(clean_ln) == 1 and "\u4e00" <= clean_ln <= "\u9fff"
+            ):
                 _push(clean_ln)
     return candidates[:8]
 
@@ -123,7 +183,8 @@ class P115FolderBody(Model):
     create: bool = False
 
 
-class ShortcutBody(Model):
+class ShortcutBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
     query: str = Field(default="", max_length=300)
     text: str = Field(default="", max_length=20000)
     auto_enqueue: bool = True
@@ -176,7 +237,10 @@ def create_app(
     )
     if is_demo:
         worker = False
-    store = Store(directory or os.environ.get("CINEBRIDGE_DATA", Path.home() / ".local/share/cinebridge"))
+    store = Store(
+        directory or os.environ.get("CINEBRIDGE_DATA", Path.home() / ".local/share/cinebridge"),
+        demo_mode=is_demo,
+    )
     # Optional zero-config bootstrap from environment variables for Docker / fnOS deployments.
     env_src_url = (os.environ.get("CUE_SOURCE_URL") or "").strip()
     if not is_demo and env_src_url and not [c for c in store.connections() if c["kind"] not in DRIVE_KINDS]:
@@ -234,7 +298,8 @@ def create_app(
     static = Path(__file__).parent / "static"
 
     def _is_same_origin(request: Request, origin: str) -> bool:
-        if (request.headers.get("sec-fetch-site") or "").strip().lower() == "cross-site":
+        sfs = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sfs and sfs not in ("same-origin", "none"):
             return False
         parsed = urlsplit(origin)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
@@ -255,19 +320,12 @@ def create_app(
                 return True
 
         client_ip = (request.client.host if request.client else "") or ""
-        is_trusted_proxy = client_ip in ("127.0.0.1", "::1", "testclient") or client_ip.startswith(
-            ("10.", "192.168.", "172.16.", "172.17.", "172.18.", "172.19.", "172.2", "172.30.", "172.31.", "100.")
-        )
-        if is_trusted_proxy:
+        if is_trusted_proxy_ip(client_ip):
             xfh = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
             xfp = (request.headers.get("x-forwarded-proto") or parsed.scheme).split(",")[0].strip().lower()
             if xfh:
                 fh, fp = _norm_netloc(xfh, xfp if xfp in ("http", "https") else parsed.scheme)
                 if o_host == fh and (o_port == fp or ":" not in xfh):
-                    return True
-            if req_host:
-                rh, _ = _norm_netloc(req_host, parsed.scheme)
-                if o_host == rh:
                     return True
         return False
 
@@ -291,20 +349,37 @@ def create_app(
 
     @app.middleware("http")
     async def protect(request: Request, call_next):
-        if request.url.path.startswith("/api/"):
-            origin = request.headers.get("origin")
-            if origin and not _is_same_origin(request, origin):
-                return JSONResponse({"detail": "不允许跨站请求"}, status_code=403)
-            if request.method in ("POST", "PUT", "PATCH"):
-                size = 0
-                chunks = []
-                async for chunk in request.stream():
-                    size += len(chunk)
-                    if size > 12 * 1024 * 1024:
-                        return JSONResponse({"detail": "请求过大"}, status_code=413)
-                    chunks.append(chunk)
-                request._body = b"".join(chunks)
-        response = await call_next(request)
+        client_ip = (request.client.host if request.client else "") or ""
+        viewer_ip = extract_viewer_ip(client_ip, request.headers.get("x-forwarded-for", ""))
+        ctx_tok = VIEWER_IP_CTX.set(viewer_ip)
+        try:
+            if request.url.path.startswith("/api/"):
+                origin = request.headers.get("origin")
+                if origin and not _is_same_origin(request, origin):
+                    return JSONResponse({"detail": "不允许跨站请求"}, status_code=403)
+                if request.method in ("POST", "PUT", "PATCH"):
+                    size = 0
+                    chunks = []
+                    try:
+                        async for chunk in request.stream():
+                            size += len(chunk)
+                            if size > 12 * 1024 * 1024:
+                                if (
+                                    request.url.path == "/api/cue/shortcut"
+                                    and (request.query_params.get("format") or "").strip().lower() == "text"
+                                ):
+                                    return Response(
+                                        "发送内容过大，请在快捷指令中先提取屏幕文字后再试",
+                                        media_type="text/plain; charset=utf-8",
+                                    )
+                                return JSONResponse({"detail": "请求过大"}, status_code=413)
+                            chunks.append(chunk)
+                    except ClientDisconnect:
+                        return Response(status_code=499)
+                    request._body = b"".join(chunks)
+            response = await call_next(request)
+        finally:
+            VIEWER_IP_CTX.reset(ctx_tok)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Frame-Options"] = "DENY"
@@ -335,7 +410,7 @@ def create_app(
 
     @app.get("/healthz")
     def health():
-        return {"status": "ok", "version": __version__, "demo_mode": is_demo}
+        return {"ok": True, "status": "ok", "app": "Cue", "version": __version__, "demo_mode": is_demo}
 
     @app.get("/api/overview")
     def overview():
@@ -363,28 +438,36 @@ def create_app(
     @app.post("/api/connections")
     def connection_save(body: Connection):
         _guard_demo()
+        payload = body.model_dump(exclude_none=True)
+        cfg = dict(payload.get("config", {}))
         if body.kind == "p115":
-            if set(body.config) - {"cookie", "root", "account", "uid"}:
+            if set(cfg) - {"cookie", "root", "account", "uid"}:
                 raise ValueError("不支持的 115 配置字段")
+            cfg["root"] = normalize_cloud_path(cfg.get("root"), default="/Cue影音")
         else:
-            if set(body.config) - {"url", "token", "root", "strip_prefix", "username", "password"}:
+            if set(cfg) - {"url", "token", "root", "strip_prefix", "username", "password"}:
                 raise ValueError("不支持的连接配置字段")
-            if body.kind == "cd2" and not body.config.get("root", "").startswith("/"):
-                raise ValueError("请填写 CD2 内的完整入库路径")
-        return store.save_connection(body.model_dump(exclude_none=True))
+            if body.kind == "cd2":
+                if not str(cfg.get("root", "")).strip().startswith("/"):
+                    raise ValueError("请填写 CD2 内的完整入库路径")
+                cfg["root"] = normalize_cloud_path(cfg["root"], default="/")
+        payload["config"] = cfg
+        with engine.lock:
+            return store.save_connection(payload)
 
     @app.delete("/api/connections/{cid}")
     def connection_delete(cid: str):
         _guard_demo()
-        store.delete_connection(cid)
+        with engine.lock:
+            store.delete_connection(cid)
         return {"ok": True}
 
     @app.post("/api/connections/{cid}/test")
     def connection_test(cid: str):
         _guard_demo()
         c = store.connection(cid, private=True)
-        if not c:
-            raise ValueError("连接不存在")
+        if not c or c.get("broken"):
+            raise ValueError("连接不存在或凭据已损坏，请重新保存配置")
         adapter = None
         try:
             if c["kind"] == "p115":
@@ -400,7 +483,7 @@ def create_app(
             adapter.search("__cinebridge_connection_test__")
             return {"ok": True, "message": "资源源可访问"}
         except Exception as exc:
-            msg = str(exc) if isinstance(exc, ValueError) else "连接测试失败，请检查网络与登录状态"
+            msg = str(exc) if is_safe_user_error(exc) else "连接测试失败，请检查网络与登录状态"
             raise ValueError(msg) from None
         finally:
             if adapter:
@@ -424,9 +507,14 @@ def create_app(
             except Exception:
                 raise ValueError("种子文件无效或暂不支持") from None
         else:
-            magnet = body.magnet
-            magnet_hash(magnet)
-        item = dict(parse_release(body.title), magnet=magnet, size=0, format="magnet")
+            magnet, _ = normalize_magnet(body.magnet)
+        item = dict(
+            parse_release(body.title),
+            raw_title=body.title.strip(),
+            magnet=magnet,
+            size=0,
+            format="magnet",
+        )
         if body.year:
             item["year"] = body.year
         return store.cache_resource(item, "import")
@@ -436,9 +524,9 @@ def create_app(
         try:
             mag = engine.resolve(rid)
             return {"magnet": mag, "info_hash": magnet_hash(mag)}
-        except ValueError as exc:
-            raise ValueError(str(exc) or "资源解析失败，请检查资源源和种子格式") from None
-        except Exception:
+        except Exception as exc:
+            if is_safe_user_error(exc):
+                raise ValueError(str(exc)) from None
             raise ValueError("资源解析失败，请检查资源源和种子格式") from None
 
     @app.get("/api/tasks")
@@ -452,9 +540,9 @@ def create_app(
             task = engine.enqueue_resource(body.resource_id, body.downloader_id)
             engine.wake()
             return task
-        except ValueError as exc:
-            raise ValueError(str(exc) or "无法创建任务，请检查资源和下载连接") from None
-        except Exception:
+        except Exception as exc:
+            if is_safe_user_error(exc):
+                raise ValueError(str(exc)) from None
             raise ValueError("无法创建任务，请检查资源和下载连接") from None
 
     @app.delete("/api/tasks/{tid}")
@@ -592,10 +680,20 @@ def create_app(
             return "image/gif"
         return None
 
-    def poster_response(path):
-        with open(path, "rb") as f:
-            head = f.read(16)
-        return FileResponse(path, media_type=image_type(head) or "image/jpeg")
+    def poster_response(path: Path) -> FileResponse | None:
+        try:
+            if not path.is_file() or path.stat().st_size <= 16:
+                path.unlink(missing_ok=True)
+                return None
+            with open(path, "rb") as f:
+                head = f.read(16)
+            mtype = image_type(head)
+            if not mtype:
+                path.unlink(missing_ok=True)
+                return None
+            return FileResponse(path, media_type=mtype)
+        except OSError:
+            return None
 
     def _poster_lock(subject_id: str) -> threading.Lock:
         with poster_guard:
@@ -614,8 +712,9 @@ def create_app(
         if not re.fullmatch(r"[0-9]{1,20}", subject_id):
             return JSONResponse({"detail": "海报不存在"}, status_code=404)
         path = poster_dir / f"{subject_id}.jpg"
-        if path.is_file():
-            return poster_response(path)
+        cached_resp = poster_response(path)
+        if cached_resp is not None:
+            return cached_resp
         now = time.time()
         with poster_guard:
             fail_ts = poster_failures.get(subject_id, 0.0)
@@ -623,8 +722,9 @@ def create_app(
                 return JSONResponse({"detail": "海报暂时无法获取"}, status_code=502)
 
         with _poster_lock(subject_id):
-            if path.is_file():
-                return poster_response(path)
+            cached_resp = poster_response(path)
+            if cached_resp is not None:
+                return cached_resp
             now = time.time()
             with poster_guard:
                 fail_ts = poster_failures.get(subject_id, 0.0)
@@ -633,9 +733,10 @@ def create_app(
             cover = store.watchlist_cover(subject_id)
             if not cover:
                 return JSONResponse({"detail": "海报不存在"}, status_code=404)
+            if not poster_sem.acquire(timeout=2.0):
+                return JSONResponse({"detail": "海报请求繁忙，请稍后重试"}, status_code=503)
             try:
-                with poster_sem:
-                    data = fetch_poster(cover)
+                data = fetch_poster(cover)
                 if not image_type(data):
                     raise ValueError("海报格式不正确")
             except Exception:
@@ -647,18 +748,26 @@ def create_app(
                             poster_failures.pop(k, None)
                     poster_failures[subject_id] = time.time()
                 return JSONResponse({"detail": "海报暂时无法获取"}, status_code=502)
+            finally:
+                poster_sem.release()
             poster_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             fd, tmp = tempfile.mkstemp(dir=poster_dir, suffix=".part")
             try:
                 with os.fdopen(fd, "wb") as f:
                     f.write(data)
+                    f.flush()
+                    try:
+                        os.fsync(f.fileno())
+                    except OSError:
+                        pass
                 os.replace(tmp, path)
             except Exception:
                 Path(tmp).unlink(missing_ok=True)
                 raise
             with poster_guard:
                 poster_failures.pop(subject_id, None)
-            return poster_response(path)
+            final_resp = poster_response(path)
+            return final_resp or JSONResponse({"detail": "海报暂时无法获取"}, status_code=502)
 
     def _active_drive(conns_list=None):
         all_conns = conns_list if conns_list is not None else store.connections()
@@ -667,16 +776,40 @@ def create_app(
         return p115s[0] if p115s else (conns[0] if conns else None)
 
     shortcut_file = Path(__file__).parent / "shortcuts" / "cue.shortcut"
+    lan_ip_cache: dict[str, object] = {"ts": 0.0, "ip": ""}
+
+    def _compute_lan_url(request: Request | None) -> str:
+        if is_demo:
+            return ""
+        now = time.time()
+        if now - float(lan_ip_cache["ts"]) > 30.0:
+            lan_ip_cache["ip"] = detect_lan_ip()
+            lan_ip_cache["ts"] = now
+        lan_ip = str(lan_ip_cache["ip"] or "")
+        if not lan_ip:
+            return ""
+        port = 8766
+        if request is not None:
+            raw_host = (request.headers.get("host") or "").strip()
+            if raw_host:
+                parsed_h = urlsplit(f"http://{raw_host}")
+                if parsed_h.port:
+                    port = parsed_h.port
+                elif (parsed_h.hostname or "").lower() not in ("testserver", ""):
+                    srv = request.scope.get("server")
+                    port = int(srv[1]) if (srv and srv[1]) else 80
+        return f"http://{lan_ip}:{port}"
 
     @app.get("/api/cue/state")
-    def cue_state():
+    def cue_state(request: Request = None):
         has_shortcut = shortcut_file.is_file()
         if is_demo:
-            has_source = bool(engine.default_gateway) or not no_default
+            has_source = bool(engine.default_gateway)
             return {
                 "version": __version__,
                 "demo_mode": True,
                 "shortcut_available": has_shortcut,
+                "lan_url": "",
                 "mode": "magnet",
                 "setup_done": True,
                 "has_115": False,
@@ -702,11 +835,12 @@ def create_app(
             cover = row.pop("cover", "")
             row["poster"] = f"/api/posters/{row['subject_id']}" if cover else None
             wl.append(row)
-        has_source = bool(sources) or bool(engine.default_gateway) or not no_default
+        has_source = bool(sources) or bool(engine.default_gateway)
         return {
             "version": __version__,
             "demo_mode": False,
             "shortcut_available": has_shortcut,
+            "lan_url": _compute_lan_url(request),
             "mode": mode or ("115" if drive else "magnet"),
             "setup_done": setup_done,
             "has_115": bool(drive),
@@ -721,7 +855,7 @@ def create_app(
         }
 
     @app.post("/api/cue/mode")
-    def cue_set_mode(body: CueModeBody):
+    def cue_set_mode(body: CueModeBody, request: Request):
         _guard_demo()
         promote_drive_id = ""
         with engine.lock:
@@ -729,9 +863,8 @@ def create_app(
             if body.setup_done:
                 store.set_setting("setup_done", "1")
             drive = _active_drive()
-            subs = store.subscriptions()
-            if subs:
-                sub = dict(subs[0])
+            for old_sub in store.subscriptions():
+                sub = dict(old_sub)
                 if body.mode == "115" and drive:
                     sub["auto_download"] = True
                     sub["downloader_id"] = drive["id"]
@@ -742,7 +875,7 @@ def create_app(
         if promote_drive_id:
             engine.promote_ready_magnets_to_drive(promote_drive_id)
             engine.trigger_search_async()
-        return cue_state()
+        return cue_state(request)
 
     @app.post("/api/cue/douban")
     def cue_save_douban(body: CueDoubanBody):
@@ -796,13 +929,13 @@ def create_app(
         return {"ok": True}
 
     @app.delete("/api/cue/115")
-    def cue_unbind_115():
+    def cue_unbind_115(request: Request):
         _guard_demo()
         with engine.lock:
             store.unbind_p115()
             if not _active_drive():
                 store.set_setting("mode", "magnet")
-        return cue_state()
+        return cue_state(request)
 
     @app.post("/api/115/qr/start")
     def api_115_qr_start(body: QrStartBody | None = None):
@@ -824,9 +957,7 @@ def create_app(
         res = qr_poll(body.uid, body.time, body.sign, body.app)
         if res.get("state") != "confirmed":
             return res
-        root = (body.root or "/Cue影音").strip() or "/Cue影音"
-        if not root.startswith("/"):
-            root = "/" + root
+        root = normalize_cloud_path(body.root, default="/Cue影音")
         with engine.lock:
             existing = [c for c in store.connections() if c["kind"] == "p115"]
             cid = existing[0]["id"] if existing else "p115-direct"
@@ -848,8 +979,8 @@ def create_app(
             store.set_setting("setup_done", "1")
             subs = store.subscriptions()
             has_sub = bool(subs)
-            if subs:
-                sub = dict(subs[0])
+            for old_sub in subs:
+                sub = dict(old_sub)
                 sub["auto_download"] = True
                 sub["downloader_id"] = cid
                 store.save_subscription(sub)
@@ -865,15 +996,16 @@ def create_app(
         if not drive:
             raise ValueError("尚未绑定 115 网盘")
         full = store.connection(drive["id"], private=True)
+        norm_path = normalize_cloud_path(path, default="/")
         is_p115 = full["kind"] == "p115"
         adapter = P115Direct(full["config"]) if is_p115 else CD2(full["config"])
         try:
             raw_items = (
-                adapter.ls_dirs(path or "/") if hasattr(adapter, "ls_dirs") else adapter.ls(path or "/")
+                adapter.ls_dirs(norm_path) if hasattr(adapter, "ls_dirs") else adapter.ls(norm_path)
             )
             items = [x for x in raw_items if x.get("is_dir")]
             items.sort(key=lambda x: x["name"].casefold())
-            return {"path": path or "/", "current_root": full["config"].get("root", "/Cue影音"), "folders": items}
+            return {"path": norm_path, "current_root": full["config"].get("root", "/Cue影音"), "folders": items}
         finally:
             adapter.close()
 
@@ -883,32 +1015,48 @@ def create_app(
         drive = _active_drive()
         if not drive:
             raise ValueError("尚未绑定 115 网盘")
-        root = body.root.strip()
-        if not root.startswith("/"):
-            root = "/" + root
+        root = normalize_cloud_path(body.root, default="/Cue影音")
         full = store.connection(drive["id"], private=True)
+        if not full or full.get("broken"):
+            raise ValueError("115 连接无效，请重新扫码绑定")
         if body.create:
             adapter = P115Direct(full["config"]) if full["kind"] == "p115" else CD2(full["config"])
             try:
                 adapter.prepare(root)
             finally:
                 adapter.close()
-        cfg = dict(full["config"], root=root)
-        return store.save_connection(
-            {"id": full["id"], "name": full["name"], "kind": full["kind"], "config": cfg, "enabled": True}
-        )
+        with engine.lock:
+            latest = store.connection(drive["id"], private=True)
+            if not latest or latest.get("broken"):
+                raise ValueError("115 连接已解绑或变更，请重新保存")
+            cfg = dict(latest["config"], root=root)
+            return store.save_connection(
+                {"id": latest["id"], "name": latest["name"], "kind": latest["kind"], "config": cfg, "enabled": True}
+            )
 
     @app.post("/api/cue/shortcut")
     async def api_cue_shortcut(request: Request, format: str = "json"):
         as_text = (format or "").strip().lower() == "text"
         ctype = (request.headers.get("content-type") or "").lower()
         raw_bytes = await request.body()
+
+        def _err_out(msg: str):
+            if as_text:
+                return Response(msg, media_type="text/plain; charset=utf-8")
+            return {"ok": False, "action": "error", "message": msg, "detail": msg}
+
+        if "multipart/form-data" not in ctype and _looks_like_binary_media(raw_bytes, ctype):
+            return _err_out("检测到原始截图文件，请在快捷指令中添加“从图像中提取文本”后再发送到 Cue")
+
         q_val, t_val, auto_enq = "", "", True
+        saw_binary_part = False
         try:
             if "application/json" in ctype or raw_bytes.lstrip().startswith(b"{"):
                 import json as _json
 
                 payload = _json.loads(raw_bytes.decode("utf-8", errors="replace") or "{}")
+                if not isinstance(payload, dict):
+                    raise ValueError("invalid json payload")
                 body = ShortcutBody(**payload)
                 q_val, t_val, auto_enq = body.query, body.text, body.auto_enqueue
             elif "multipart/form-data" in ctype:
@@ -922,8 +1070,12 @@ def create_app(
                     for part in msg_obj.iter_parts():
                         if part.get_content_disposition() == "form-data":
                             pname = part.get_param("name", header="content-disposition")
+                            pbytes = part.get_payload(decode=True) or b""
+                            pct = part.get_content_type() or ""
+                            if _looks_like_binary_media(pbytes, pct):
+                                saw_binary_part = True
+                                continue
                             if pname:
-                                pbytes = part.get_payload(decode=True) or b""
                                 fields[str(pname)] = pbytes.decode("utf-8", errors="replace")
                 q_val = (fields.get("query") or "")[:300]
                 t_val = (fields.get("text") or "")[:20000]
@@ -940,94 +1092,86 @@ def create_app(
                 if not q_val and not t_val and raw_bytes:
                     t_val = raw_bytes.decode("utf-8", errors="replace")[:20000]
         except Exception:
-            if as_text:
-                return Response("请求格式无法识别，请更新快捷指令后重试", media_type="text/plain; charset=utf-8")
-            raise ValueError("快捷指令参数格式不正确") from None
+            return _err_out("请求格式无法识别，请更新快捷指令后重试")
 
-        def _err_out(msg: str):
-            if as_text:
-                return Response(msg, media_type="text/plain; charset=utf-8")
-            raise ValueError(msg)
+        if not q_val and not t_val and saw_binary_part:
+            return _err_out("检测到原始截图文件，请在快捷指令中添加“从图像中提取文本”后再发送到 Cue")
 
         cands = extract_shortcut_candidates(q_val, t_val)
+        if is_demo:
+            cands = cands[:2]
         if not cands:
             return _err_out("未在当前画面识别到电影或剧集名称，请切到有片名的画面重试")
-        chosen = None
-        matched_query = ""
-        last_err = ""
-        fallback_pair: tuple[dict, str] | None = None
-        for cand in cands:
-            res = engine.search(cand)
-            items = res.get("items") or []
-            if not items:
-                if res.get("errors"):
-                    last_err = res["errors"][0].get("message") or ""
-                continue
-            strict = choose_candidate(cand, None, items)
-            if strict:
-                chosen = strict
-                matched_query = cand
-                break
-            if fallback_pair is None:
-                ranked = sorted(
-                    items,
-                    key=lambda r: (
-                        int(r.get("resolution") or 0),
-                        1 if re.search(r"中字|中文字幕|国语|简繁|双语", str(r.get("name") or "")) else 0,
-                        int(r.get("size") or 0),
-                    ),
-                    reverse=True,
-                )
-                fallback_pair = (ranked[0], cand)
-        if not chosen and fallback_pair:
-            chosen, matched_query = fallback_pair
-        if not chosen:
-            return _err_out(last_err or f"暂未找到《{cands[0]}》的高清片源")
 
-        clean_title = clean_folder_title(chosen.get("title") or matched_query)
-        res_num = int(chosen.get("resolution") or 0)
-        res_label = "4K UHD" if res_num >= 2160 else (f"{res_num}P" if res_num >= 720 else "高清")
-        drive = None if is_demo else _active_drive()
-        mode = "magnet" if is_demo else (store.get_setting("mode", "") or ("115" if drive else "magnet"))
+        def _execute_shortcut():
+            chosen = None
+            matched_query = ""
+            last_err = ""
+            for cand in cands:
+                res = engine.search(cand)
+                items = res.get("items") or []
+                if not items:
+                    if res.get("errors"):
+                        last_err = res["errors"][0].get("message") or ""
+                    continue
+                strict = choose_candidate(cand, None, items)
+                if strict:
+                    chosen = strict
+                    matched_query = cand
+                    break
+            if not chosen:
+                return _err_out(last_err or f"暂未找到《{cands[0]}》的高清片源")
 
-        if not is_demo and auto_enq and mode == "115" and drive:
+            clean_title = clean_folder_title(chosen.get("title") or matched_query)
+            res_num = int(chosen.get("resolution") or 0)
+            res_label = "4K UHD" if res_num >= 2160 else (f"{res_num}P" if res_num >= 720 else "高清")
+            drive = None if is_demo else _active_drive()
+            saved_mode = "" if is_demo else store.get_setting("mode", "")
+            mode = "magnet" if is_demo else (saved_mode or ("115" if drive else "magnet"))
+
+            if not is_demo and auto_enq and mode == "115" and drive:
+                try:
+                    task = engine.enqueue_resource(chosen["id"], drive["id"])
+                    engine.wake()
+                except Exception as exc:
+                    return _err_out(str(exc) if is_safe_user_error(exc) else "提交 115 离线任务失败")
+                msg = f"已自动入库 115：《{clean_title}》（{res_label}）"
+                if as_text:
+                    return Response(msg, media_type="text/plain; charset=utf-8")
+                return {
+                    "ok": True,
+                    "action": "queued_115",
+                    "query": matched_query,
+                    "title": clean_title,
+                    "resource_name": chosen.get("name") or clean_title,
+                    "resolution": res_num,
+                    "magnet": task["magnet"],
+                    "task_id": task["id"],
+                    "message": msg,
+                }
+
             try:
-                task = engine.enqueue_resource(chosen["id"], drive["id"])
-                engine.wake()
+                mag = chosen.get("magnet") or engine.resolve(chosen["id"])
             except Exception as exc:
-                return _err_out(str(exc) if isinstance(exc, ValueError) else "提交 115 离线任务失败")
-            msg = f"已自动入库 115：《{clean_title}》（{res_label}）"
+                return _err_out(str(exc) if is_safe_user_error(exc) else "提取高清磁力链失败")
+            if not is_demo and auto_enq and saved_mode == "115" and not drive:
+                msg = f"尚未连接 115 网盘，已改为提取《{clean_title}》（{res_label}）高清磁力链"
+            else:
+                msg = f"已找到《{clean_title}》（{res_label}）高清磁力链"
             if as_text:
-                return Response(msg, media_type="text/plain; charset=utf-8")
+                return Response(f"{msg}\n{mag}", media_type="text/plain; charset=utf-8")
             return {
                 "ok": True,
-                "action": "queued_115",
+                "action": "magnet",
                 "query": matched_query,
                 "title": clean_title,
                 "resource_name": chosen.get("name") or clean_title,
                 "resolution": res_num,
-                "magnet": task["magnet"],
-                "task_id": task["id"],
+                "magnet": mag,
                 "message": msg,
             }
 
-        try:
-            mag = chosen.get("magnet") or engine.resolve(chosen["id"])
-        except Exception as exc:
-            return _err_out(str(exc) if isinstance(exc, ValueError) else "提取高清磁力链失败")
-        msg = f"已找到《{clean_title}》（{res_label}）高清磁力链"
-        if as_text:
-            return Response(f"{msg}\n{mag}", media_type="text/plain; charset=utf-8")
-        return {
-            "ok": True,
-            "action": "magnet",
-            "query": matched_query,
-            "title": clean_title,
-            "resource_name": chosen.get("name") or clean_title,
-            "resolution": res_num,
-            "magnet": mag,
-            "message": msg,
-        }
+        return await run_in_threadpool(_execute_shortcut)
 
     @app.get("/api/cue/shortcut.shortcut")
     def api_cue_shortcut_download():
