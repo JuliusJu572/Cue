@@ -345,8 +345,20 @@ class Store:
                 raise ValueError("任务不存在")
             if row[0] == "submitting":
                 raise ValueError("任务正在提交中，请稍后再试")
-            db.execute("UPDATE watchlist SET task_id=NULL WHERE task_id=?", (tid,))
+            db.execute(
+                "UPDATE watchlist SET task_id=NULL, "
+                "status=CASE WHEN status='queued' THEN 'baseline' ELSE status END "
+                "WHERE task_id=?",
+                (tid,),
+            )
             db.execute("DELETE FROM tasks WHERE id=?", (tid,))
+
+    def release_watchlist_task(self, tid, next_status="baseline"):
+        with self.db() as db:
+            db.execute(
+                "UPDATE watchlist SET task_id=NULL, status=? WHERE task_id=? AND status='queued'",
+                (next_status, tid),
+            )
 
     def unbind_p115(self):
         now = time.time()
@@ -355,6 +367,17 @@ class Store:
                 r[0] for r in db.execute("SELECT id FROM connections WHERE kind='p115'").fetchall()
             ]
             for cid in p115_ids:
+                queued_tids = [
+                    r[0]
+                    for r in db.execute(
+                        "SELECT id FROM tasks WHERE downloader_id=? AND status='queued'", (cid,)
+                    ).fetchall()
+                ]
+                for tid in queued_tids:
+                    db.execute(
+                        "UPDATE watchlist SET task_id=NULL, status='baseline' WHERE task_id=? AND status='queued'",
+                        (tid,),
+                    )
                 db.execute(
                     "UPDATE tasks SET status='cancelled',message='已解绑 115 连接',updated=? "
                     "WHERE downloader_id=? AND status='queued'",
@@ -539,15 +562,24 @@ class Store:
             row = db.execute("SELECT * FROM watchlist WHERE id=?", (wid,)).fetchone()
             if not row:
                 raise ValueError("想看条目不存在")
-            if row["status"] in ("baseline", "needs_review", "waiting"):
-                db.execute("UPDATE watchlist SET status='waiting', last_search=0 WHERE id=?", (wid,))
+            can_reset = row["status"] in ("baseline", "needs_review", "waiting", "ready_magnet")
+            if not can_reset and row["status"] == "queued":
+                tid = row["task_id"]
+                t_row = db.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone() if tid else None
+                if not t_row or t_row[0] in ("cancelled", "failed"):
+                    can_reset = True
+            if can_reset:
+                db.execute("UPDATE watchlist SET status='waiting', task_id=NULL, last_search=0 WHERE id=?", (wid,))
             updated = db.execute("SELECT * FROM watchlist WHERE id=?", (wid,)).fetchone()
             return dict(updated)
 
     def watch_all_baseline(self):
         with self.db() as db:
             cur = db.execute(
-                "UPDATE watchlist SET status='waiting', last_search=0 WHERE status IN ('baseline', 'needs_review')"
+                "UPDATE watchlist SET status='waiting', task_id=NULL, last_search=0 "
+                "WHERE status IN ('baseline', 'needs_review') "
+                "OR (status='queued' AND (task_id IS NULL OR task_id NOT IN "
+                "(SELECT id FROM tasks WHERE status NOT IN ('cancelled', 'failed'))))"
             )
             count = cur.rowcount
             subs = [

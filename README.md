@@ -20,7 +20,7 @@ curl -fsSL https://cue.mukicheung.com/install.sh | bash
 curl -fsSL https://raw.githubusercontent.com/Mukicheung/Cue/main/scripts/install.sh | bash
 ```
 
-如果已下载本仓库压缩包，在 Mac 上也可直接双击 [`scripts/Cue-Mac启动.command`](scripts/Cue-Mac启动.command)。
+如果已下载本仓库压缩包，在 Mac 上也可直接双击 [`scripts/Cue-Mac.command`](scripts/Cue-Mac.command)（或从 Releases 下载 `Cue-Mac.zip` 解压双击）。
 
 ### 方式二：Windows 一行启动（免装 Docker、免装 Python）
 
@@ -30,7 +30,7 @@ curl -fsSL https://raw.githubusercontent.com/Mukicheung/Cue/main/scripts/install
 irm https://cue.mukicheung.com/install.ps1 | iex
 ```
 
-如果已下载本仓库压缩包，解压后直接双击 [`scripts/Cue-Windows启动.bat`](scripts/Cue-Windows启动.bat) 即可。
+如果已下载本仓库压缩包，解压后直接双击 [`scripts/Cue-Windows.bat`](scripts/Cue-Windows.bat)（也可从 Releases 单独下载 `Cue-Windows.bat` 双击自动安装）。
 
 ### 方式三：飞牛 NAS（fnOS，推荐 24 小时挂机）
 
@@ -64,7 +64,7 @@ volumes:
 
 ## iPhone 侧键（Action Button）识屏自动入库
 
-在同一个局域网下用 iPhone Safari 打开 `http://你的设备局域网IP:8766`，进入右上角「**设置 → iPhone 侧键识屏入库**」点击下载官方已签名快捷指令（或直接从 Releases 下载 `Cue识屏入库.shortcut`），按提示填入你的 Cue 局域网地址并绑定到 iPhone 操作按钮或轻点背面。刷到任何电影画面按一下即可自动识别片名并入库 115。
+在同一个局域网下用 iPhone Safari 打开 `http://你的设备局域网IP:8766`，进入右上角「**设置 → iPhone 侧键识屏入库**」点击下载官方已签名快捷指令（或直接从 Releases 下载 `Cue.shortcut`），按提示填入你的 Cue 局域网地址并绑定到 iPhone 操作按钮或轻点背面。刷到任何电影画面按一下即可自动识别片名并入库 115。
 
 ## 遇到问题怎么办
 

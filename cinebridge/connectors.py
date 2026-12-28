@@ -159,16 +159,55 @@ def douban_cover(item):
 
 
 def parse_release(name):
-    name = re.sub(r"\.torrent$", "", name, flags=re.I)
-    match = re.search(r"(?<!\d)((?:19|20)\d{2})(?!\d)", name)
-    year = int(match[1]) if match else None
-    title = name[: match.start()] if match else re.split(r"(?i)\b(?:2160p|1080p|720p|s\d{2})\b", name)[0]
-    resolution = re.search(r"(?i)(2160|1080|720)p", name)
+    raw_name = re.sub(r"\.torrent$", "", name or "", flags=re.I)
+    work = raw_name
+    lead_m = re.match(r"^\s*(\d{3,6})[\s._-]+(?=[A-Za-z\u4e00-\u9fff\[【])", work)
+    if lead_m:
+        work = work[lead_m.end() :]
+
+    tech_split = re.search(
+        r"(?i)(?:^|[\s._\-\[\]【】()])(2160p|4k|uhd|1080[pi]|720p|480p|blu-?ray|bdmv|remux|web-?dl|webrip|hdtv|s\d{2}(?:e\d{2})?)\b",
+        work,
+    )
+    tech_pos = tech_split.start() if tech_split else len(work)
+
+    year = None
+    cut_pos = None
+    for ym in re.finditer(r"(?<!\d)((?:19|20)\d{2})(?!\d)", work):
+        yr_val = int(ym.group(1))
+        if not (1888 <= yr_val <= 2030):
+            continue
+        if ym.start() == 0:
+            # Leading year-like title such as "1917.2019.2160p" or "1917 2160p": keep title intact
+            continue
+        if ym.start() <= tech_pos + 12:
+            year = yr_val
+            cut_pos = ym.start()
+
+    if cut_pos is not None:
+        raw_title = work[:cut_pos]
+    elif tech_split and tech_split.start() > 0:
+        raw_title = work[: tech_split.start()]
+    else:
+        raw_title = work
+
+    clean_title = raw_title.replace(".", " ").strip(" ._-()[]")
+    if not clean_title:
+        clean_title = work.split(".")[0].replace("_", " ").strip(" ._-()[]") or raw_name.strip()
+
+    res_m = re.search(r"(?i)(2160|1080|720)p", raw_name)
+    if res_m:
+        res_num = int(res_m.group(1))
+    elif re.search(r"(?i)(?:^|[\s._\-\[\]【】()])(?:4k|uhd)(?=$|[\s._\-\[\]【】()])", raw_name):
+        res_num = 2160
+    else:
+        res_num = 0
+
     return {
-        "title": title.replace(".", " ").strip(" ._-()[]"),
+        "title": clean_title,
         "year": year,
-        "resolution": int(resolution[1]) if resolution else 0,
-        "name": name,
+        "resolution": res_num,
+        "name": raw_name,
     }
 
 
@@ -306,6 +345,7 @@ class GatewaySource:
             try:
                 with self.http.stream("POST", url, json=body, headers=req_headers) as response:
                     messages = {
+                        400: "搜索关键词包含不支持的字符，请换个词试试",
                         401: "网关授权已失效，请更新访问令牌",
                         410: "资源已过期，请重新搜索后再试",
                         429: "请求过于频繁，请稍后再试",

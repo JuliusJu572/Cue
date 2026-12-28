@@ -126,6 +126,24 @@
       glow2: [96, 36, 20],
       shadow: [38, 22, 12],
     },
+    parasite: {
+      base: [24, 52, 46],
+      glow1: [64, 118, 96],
+      glow2: [168, 108, 42],
+      shadow: [10, 22, 20],
+    },
+    matrix: {
+      base: [16, 44, 48],
+      glow1: [38, 106, 112],
+      glow2: [24, 72, 88],
+      shadow: [8, 18, 22],
+    },
+    wanderingearth2: {
+      base: [20, 44, 76],
+      glow1: [54, 106, 162],
+      glow2: [204, 86, 32],
+      shadow: [10, 20, 38],
+    },
     newpaintedskin: {
       base: [88, 32, 36],
       glow1: [158, 64, 58],
@@ -169,13 +187,13 @@
       paletteKey: "bladerunner2049",
     },
     {
-      key: "feat-spiderverse",
-      title: "蜘蛛侠：纵横宇宙",
-      searchQuery: "蜘蛛侠：纵横宇宙",
-      year: 2023,
-      spec: "4K 杜比视界 · 高码率",
-      poster: "/static/posters/spiderverse.jpg",
-      paletteKey: "spiderverse",
+      key: "feat-parasite",
+      title: "寄生虫",
+      searchQuery: "寄生虫",
+      year: 2019,
+      spec: "4K HDR · 金棕榈最佳影片",
+      poster: "/static/posters/parasite.jpg",
+      paletteKey: "parasite",
     },
     {
       key: "feat-interstellar",
@@ -196,22 +214,22 @@
       paletteKey: "inception",
     },
     {
-      key: "feat-budapest",
-      title: "布达佩斯大饭店",
-      searchQuery: "布达佩斯大饭店",
-      year: 2014,
-      spec: "4K 修复 · 高码率",
-      poster: "/static/posters/budapest.jpg",
-      paletteKey: "budapest",
+      key: "feat-wanderingearth2",
+      title: "流浪地球 2",
+      searchQuery: "流浪地球2",
+      year: 2023,
+      spec: "4K IMAX · 杜比全景声",
+      poster: "/static/posters/wanderingearth2.jpg",
+      paletteKey: "wanderingearth2",
     },
     {
-      key: "feat-inthemoodforlove",
-      title: "花样年华",
-      searchQuery: "花样年华",
-      year: 2000,
-      spec: "4K 大师修复版",
-      poster: "/static/posters/inthemoodforlove.jpg",
-      paletteKey: "inthemoodforlove",
+      key: "feat-matrix",
+      title: "黑客帝国",
+      searchQuery: "黑客帝国",
+      year: 1999,
+      spec: "4K UHD · 杜比视界重制",
+      poster: "/static/posters/matrix.jpg",
+      paletteKey: "matrix",
     },
   ];
 
@@ -219,6 +237,9 @@
     { re: /沙丘\s*2|dune.*two/i, poster: "/static/posters/dune2.jpg", paletteKey: "dune2" },
     { re: /奥本海默|oppenheimer/i, poster: "/static/posters/oppenheimer.jpg", paletteKey: "oppenheimer" },
     { re: /银翼杀手\s*2049|blade\s*runner\s*2049/i, poster: "/static/posters/bladerunner2049.jpg", paletteKey: "bladerunner2049" },
+    { re: /寄生虫|parasite/i, poster: "/static/posters/parasite.jpg", paletteKey: "parasite" },
+    { re: /流浪地球\s*2|wandering\s*earth\s*(?:2|ii)/i, poster: "/static/posters/wanderingearth2.jpg", paletteKey: "wanderingearth2" },
+    { re: /黑客帝国|the\s*matrix/i, poster: "/static/posters/matrix.jpg", paletteKey: "matrix" },
     { re: /纵横宇宙|across.*spider/i, poster: "/static/posters/spiderverse.jpg", paletteKey: "spiderverse" },
     { re: /星际穿越|interstellar/i, poster: "/static/posters/interstellar.jpg", paletteKey: "interstellar" },
     { re: /布达佩斯大饭店|grand\s*budapest/i, poster: "/static/posters/budapest.jpg", paletteKey: "budapest" },
@@ -934,7 +955,7 @@
   async function api(path, options = {}) {
     const init = {
       method: options.method || "GET",
-      headers: { Accept: "application/json" },
+      headers: { Accept: "application/json", "X-Cue-Request": "1" },
     };
     if (options.signal) {
       init.signal = options.signal;
@@ -1067,12 +1088,13 @@
   function popOverlayHistoryTo(targetDepth = 0) {
     const diff = state.overlayDepth - targetDepth;
     if (diff > 0) {
-      state.ignoringPopCount += diff;
+      // WHATWG: a single history.go(-diff) call fires at most ONE popstate event.
+      state.ignoringPopCount += 1;
       state.overlayDepth = targetDepth;
       try {
         history.go(-diff);
       } catch {
-        state.ignoringPopCount = Math.max(0, state.ignoringPopCount - diff);
+        state.ignoringPopCount = Math.max(0, state.ignoringPopCount - 1);
       }
     }
   }
@@ -1172,6 +1194,7 @@
     const byHash = new Map();
     const byCleanTitle = new Map();
     for (const t of state.data?.tasks || []) {
+      if (t.status === "cancelled") continue;
       byId.set(t.id, t);
       if (t.info_hash) byHash.set(t.info_hash, t);
       const k = cleanMovieTitle(t.title).toLowerCase();
@@ -1338,6 +1361,7 @@
     const isHome = state.view === "home";
     document.body.classList.toggle("view-home", isHome);
     document.body.classList.toggle("view-setup", !isHome);
+    document.body.classList.toggle("is-demo", Boolean(d.demo_mode));
     dockWrap.hidden = !isHome;
 
     if (state.view === "setup") {
@@ -1909,7 +1933,7 @@
     syncMineDefaultIndexIfNeeded();
 
     const hasSources = Boolean(d.has_source || (d.sources || []).length > 0);
-    const noticeHtml = !hasSources
+    const noticeHtml = !hasSources && !d.demo_mode
       ? `<button type="button" class="hero-notice-btn" data-action="open-settings-advanced">尚未配置片源接口 · 点击接入 ›</button>`
       : "";
 
@@ -2076,19 +2100,40 @@
       const clampedVx = clamp(vxCards, -9, 9);
 
       state.phys.vel = clampedVx;
-      const baseRound = Math.round(dr.anchorPos);
-      const projected = state.phys.pos + clampedVx * 0.22;
-      const snapped = clamp(Math.round(projected), baseRound - 3, baseRound + 3);
+      const throwDelta = clamp(clampedVx * 0.22, -3, 3);
+      const snapped = Math.round(state.phys.pos + throwDelta);
       state.phys.target = clampTargetIfNonCircular(snapped);
       wakePhysics();
     };
 
     viewport.addEventListener("pointerup", finishPointerDrag);
     viewport.addEventListener("pointercancel", finishPointerDrag);
+    if (state._globalDragCleanup) {
+      window.removeEventListener("pointerup", state._globalDragCleanup);
+      window.removeEventListener("blur", state._globalDragCleanup);
+    }
+    state._globalDragCleanup = (ev) => finishPointerDrag(ev || {});
+    window.addEventListener("pointerup", state._globalDragCleanup);
+    window.addEventListener("blur", state._globalDragCleanup);
 
     viewport.addEventListener("click", (e) => {
       if (performance.now() < state.suppressClickUntil) return;
-      const cardEl = e.target.closest(".cf-card");
+      let cardEl = e.target.closest(".cf-card");
+      if (!cardEl && typeof e.clientX === "number") {
+        let bestZ = -1;
+        for (const entry of state.phys.mountedByVIdx.values()) {
+          const el = entry.el;
+          if (!el || parseFloat(el.style.opacity || "0") < 0.08) continue;
+          const r = el.getBoundingClientRect();
+          if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) {
+            const z = parseInt(el.style.zIndex || "0", 10) || 0;
+            if (z > bestZ) {
+              bestZ = z;
+              cardEl = el;
+            }
+          }
+        }
+      }
       if (!cardEl) return;
       const clickedVIdx = Number(cardEl.dataset.vidx);
       if (Number.isNaN(clickedVIdx)) return;
@@ -2126,6 +2171,9 @@
   /* ---------- 丝滑进出浮层抽屉（保滚动位置刷新 + 返回列表闭环） ---------- */
 
   function updateDrawerHtmlPreservingScroll(html) {
+    if (state.isFilterComposing && document.activeElement?.id === "sheet-filter-input") {
+      return;
+    }
     const oldBody = $(".drawer-body", drawerContent);
     const prevScroll = oldBody ? oldBody.scrollTop : 0;
     const activeFilter = document.activeElement?.id === "sheet-filter-input";
@@ -2202,7 +2250,7 @@
     syncOverlayBackdropState();
   }
 
-  function closeDrawer({ fromPopstate = false } = {}) {
+  function closeDrawer({ fromPopstate = false, keepHistory = false } = {}) {
     if (!state.drawerMode && drawerBackdrop.hidden) return;
     const wasSearch = state.drawerMode === "search";
     if (wasSearch) {
@@ -2211,7 +2259,7 @@
     }
     state.returnToSheet = null;
     state.drawerMode = "";
-    if (!fromPopstate && state.overlayDepth > 0 && !dialogEl.open) {
+    if (!fromPopstate && !keepHistory && state.overlayDepth > 0 && !dialogEl.open) {
       popOverlayHistoryTo(0);
     }
     syncOverlayBackdropState();
@@ -2465,7 +2513,14 @@
 
     let bodyHtml = "";
     if (isWl) {
-      if (!sub) {
+      if (d.demo_mode) {
+        bodyHtml = `
+          <div class="empty-row">
+            <span>当前为公开在线体验站（可直接搜片并复制 4K 磁力）。一行命令部署到你的电脑或飞牛 NAS 后，即可绑定豆瓣「想看」与 115 网盘全自动入库。</span>
+            <button type="button" class="primary btn-sm" data-action="open-settings-douban">两分钟部署到本机</button>
+          </div>
+        `;
+      } else if (!sub) {
         bodyHtml = `
           <div class="empty-row">
             <span>尚未绑定豆瓣账号，绑定后在豆瓣点“想看”即可自动追更。</span>
@@ -2694,7 +2749,15 @@
     } catch (err) {
       state.qrPolling = false;
       if (sessionId !== state.qrSessionId || !state.qr || state.qr.uid !== currentUid) return;
-      state.qr.statusText = err.message || "网络波动，继续等待扫码...";
+      const msg = err.message || "";
+      if (msg && !msg.includes("Failed to fetch") && !msg.includes("NetworkError")) {
+        stopQrPoll();
+        state.qr.expired = true;
+        state.qr.statusText = msg;
+        refreshQrSlot();
+        return;
+      }
+      state.qr.statusText = "网络波动，继续等待扫码...";
       refreshQrSlot();
       scheduleQrPoll(sessionId);
     }
@@ -2924,6 +2987,11 @@
   /* ---------- 设置弹窗 ---------- */
 
   function openSettingsDialog({ openAdvanced = false, focusDouban = false } = {}) {
+    if (state.dialogClosingTimer) {
+      clearTimeout(state.dialogClosingTimer);
+      state.dialogClosingTimer = null;
+      dialogEl.classList.remove("closing");
+    }
     stopQrPoll();
     state.qr = null;
     state.folderReqSeq += 1;
@@ -2933,7 +3001,8 @@
     if (!dialogEl.open) {
       dialogEl.classList.remove("closing");
       dialogEl.showModal();
-      pushOverlayHistory(state.drawerMode ? state.overlayDepth + 1 : 1);
+      const targetDepth = state.drawerMode ? state.overlayDepth + 1 : 1;
+      pushOverlayHistory(targetDepth);
     }
     syncOverlayBackdropState();
     if (focusDouban) {
@@ -2953,10 +3022,16 @@
       popOverlayHistoryTo(targetDepth);
     }
     dialogEl.classList.add("closing");
-    setTimeout(() => {
+    if (state.dialogClosingTimer) clearTimeout(state.dialogClosingTimer);
+    state.dialogClosingTimer = setTimeout(() => {
+      state.dialogClosingTimer = null;
       dialogEl.classList.remove("closing");
       if (dialogEl.open) dialogEl.close();
       syncOverlayBackdropState();
+      if (state.pendingSurfaceRefresh) {
+        state.pendingSurfaceRefresh = false;
+        refreshLiveSurfaces();
+      }
     }, 270);
   }
 
@@ -3156,7 +3231,7 @@ volumes:
             </label>
             <div class="btn-row">
               <button type="submit" id="settings-douban-submit" class="primary btn-sm">保存并同步</button>
-              <span class="help">${sub ? `${formatRelativeTime(sub.last_poll)}${sub.message ? ` · ${sub.message}` : ""}` : "支持网页链接、App 分享短链与带点号个性域名"}</span>
+              <span class="help">${sub ? `${formatRelativeTime(sub.last_poll)}${sub.message ? ` · ${esc(sub.message)}` : ""}` : "支持网页链接、App 分享短链与带点号个性域名"}</span>
             </div>
           </form>
           ${baselineNoticeHtml}
@@ -3182,7 +3257,7 @@ volumes:
           </div>
           <p class="step-desc" style="margin-top:0;">在同一个 Wi-Fi 下用 iPhone Safari 打开本页（<code>http://你的设备局域网IP:${esc(window.location.port || "8766")}</code>），点击下方按钮安装快捷指令并填入该地址；刷到电影画面按一下侧键即可自动识屏入库。</p>
           <div class="btn-row">
-            <a class="secondary btn-sm" href="/api/cue/shortcut.shortcut" download="Cue识屏入库.shortcut" style="text-decoration:none;">下载 iPhone 识屏快捷指令</a>
+            <a class="secondary btn-sm" href="/api/cue/shortcut.shortcut" download="Cue.shortcut" style="text-decoration:none;">下载 iPhone 识屏快捷指令</a>
           </div>
         </section>
         `
@@ -3293,14 +3368,21 @@ volumes:
       } else {
         renderHomeView({ animate: true, choreo: "intro" });
       }
-    } else if (changed && !dialogEl.open) {
-      refreshLiveSurfaces();
+    } else if (changed) {
+      if (dialogEl.open) {
+        state.pendingSurfaceRefresh = true;
+      } else {
+        refreshLiveSurfaces();
+      }
     }
   }
 
   async function runSearch(query) {
     const q = (query || "").trim();
     if (!q) return;
+    if (searchInput && document.activeElement === searchInput) {
+      searchInput.blur();
+    }
     if (state.searchAbort) {
       state.searchAbort.abort();
     }
@@ -3755,16 +3837,21 @@ volumes:
       } else if (action === "close-dialog") {
         closeDialog();
       } else if (action === "open-settings-douban") {
-        closeDrawer();
+        const hadDrawer = Boolean(state.drawerMode);
+        closeDrawer({ keepHistory: hadDrawer });
         openSettingsDialog({ focusDouban: true });
       } else if (action === "open-settings-advanced") {
-        closeDrawer();
+        const hadDrawer = Boolean(state.drawerMode);
+        closeDrawer({ keepHistory: hadDrawer });
         openSettingsDialog({ openAdvanced: true });
       } else if (action === "open-115-bind") {
-        closeDrawer();
+        const hadDrawer = Boolean(state.drawerMode);
+        closeDrawer({ keepHistory: hadDrawer });
         openSettingsDialog();
-        state.settingsMode = "115";
-        renderSettingsDialog();
+        if (!state.data?.demo_mode) {
+          state.settingsMode = "115";
+          renderSettingsDialog();
+        }
       } else if (action === "reopen-setup") {
         closeDialog();
         closeDrawer();
@@ -4020,8 +4107,21 @@ volumes:
     searchInput.focus();
   });
 
+  drawerContent.addEventListener("compositionstart", (e) => {
+    if (e.target && e.target.id === "sheet-filter-input") state.isFilterComposing = true;
+  });
+  drawerContent.addEventListener("compositionend", (e) => {
+    if (e.target && e.target.id === "sheet-filter-input") {
+      state.isFilterComposing = false;
+      state.sheetFilter = e.target.value || "";
+      const slot = $("#sheet-list-slot", drawerContent);
+      if (slot) slot.innerHTML = renderWatchlistRowsHtml(false);
+    }
+  });
+
   drawerContent.addEventListener("input", (e) => {
     if (e.target && e.target.id === "sheet-filter-input") {
+      if (state.isFilterComposing) return;
       state.sheetFilter = e.target.value || "";
       const slot = $("#sheet-list-slot", drawerContent);
       if (slot) {
@@ -4030,8 +4130,13 @@ volumes:
     }
   });
 
+  let drawerBackdropDownTarget = null;
+  drawerBackdrop.addEventListener("pointerdown", (e) => {
+    drawerBackdropDownTarget = e.target;
+  });
   drawerBackdrop.addEventListener("click", (e) => {
-    if (e.target === drawerBackdrop) closeDrawer();
+    if (e.target === drawerBackdrop && drawerBackdropDownTarget === drawerBackdrop) closeDrawer();
+    drawerBackdropDownTarget = null;
   });
 
   const prewarmRowOnApproach = (e) => {
@@ -4170,6 +4275,7 @@ volumes:
     const isTyping = tag === "input" || tag === "textarea" || tag === "select" || e.target?.isContentEditable;
 
     if (e.key === "Escape") {
+      if (dialogEl.open) return;
       if (state.drawerMode === "search" && state.returnToSheet) {
         e.preventDefault();
         restoreSheetFromSearch();
@@ -4207,8 +4313,21 @@ volumes:
     }
   });
 
+  let dialogDownTarget = null;
+  dialogEl.addEventListener("pointerdown", (e) => {
+    dialogDownTarget = e.target;
+  });
   dialogEl.addEventListener("click", (e) => {
-    if (e.target === dialogEl) closeDialog();
+    if (e.target === dialogEl && dialogDownTarget === dialogEl) closeDialog();
+    dialogDownTarget = null;
+  });
+
+  dialogEl.addEventListener("close", () => {
+    syncOverlayBackdropState();
+    if (state.pendingSurfaceRefresh) {
+      state.pendingSurfaceRefresh = false;
+      refreshLiveSurfaces();
+    }
   });
 
   dialogEl.addEventListener("cancel", (e) => {

@@ -40,6 +40,7 @@ class Engine:
         self.lock = threading.RLock()
         self._tick_lock = threading.Lock()
         self._search_waiting_lock = threading.Lock()
+        self._search_pending = False
         self._syncing_sids: set[str] = set()
         self._search_cache: dict[tuple, tuple[float, list[dict]]] = {}
         self.stop_event = threading.Event()
@@ -251,72 +252,91 @@ class Engine:
             finally:
                 if remote and hasattr(remote, "close"):
                     remote.close()
-        for task in self.store.tasks():
-            if task["status"] not in ("submitted", "downloading", "downloaded", "needs_review"):
-                continue
-            remote = None
-            try:
-                connection = self.store.connection(task["downloader_id"], private=True)
-                if not connection or not connection["enabled"]:
+        remotes_cache: dict[str, object] = {}
+        try:
+            for task in self.store.tasks():
+                if task["status"] not in ("submitted", "downloading", "downloaded", "needs_review"):
                     continue
-                remote = self.downloader_factory(connection)
-                status = remote.status(task["info_hash"], task["folder"])
-                if status["status"] == "finished" or task["status"] == "downloaded":
-                    self._safe_update_polled_task(
-                        task["id"], status="downloaded", progress=100, message="下载完成，正在验证媒体文件"
-                    )
-                    files = remote.media_files(task["folder"])
-                    if files:
+                try:
+                    did = task["downloader_id"]
+                    remote = remotes_cache.get(did)
+                    if remote is None:
+                        connection = self.store.connection(did, private=True)
+                        if not connection or not connection["enabled"]:
+                            continue
+                        remote = self.downloader_factory(connection)
+                        remotes_cache[did] = (remote, connection)
+                    else:
+                        remote, connection = remote
+                    status = remote.status(task["info_hash"], task["folder"])
+                    if status["status"] == "finished" or task["status"] == "downloaded":
                         self._safe_update_polled_task(
-                            task["id"],
-                            status="completed",
-                            files=files,
-                            message="远端下载完成，媒体文件已验证",
+                            task["id"], status="downloaded", progress=100, message="下载完成，正在验证媒体文件"
                         )
-                        self.store.event("任务完成，媒体文件已验证")
-                elif status["status"] in ("pending", "downloading"):
-                    self._safe_update_polled_task(
-                        task["id"], status="downloading", progress=status["progress"], message="远端正在下载"
-                    )
-                elif status["status"] == "error":
-                    err_msg = (
-                        "115 离线下载失败，可稍后重试"
-                        if connection.get("kind") == "p115"
-                        else "远端下载失败，请先处理 CD2 中的失败任务再重试"
-                    )
-                    self._safe_update_polled_task(task["id"], status="failed", message=err_msg)
-            except Exception:
-                self._safe_update_polled_task(task["id"], message="暂时无法核对远端状态，将在下一轮重试")
-            finally:
-                if remote and hasattr(remote, "close"):
-                    remote.close()
+                        files = remote.media_files(task["folder"])
+                        if files:
+                            self._safe_update_polled_task(
+                                task["id"],
+                                status="completed",
+                                files=files,
+                                message="远端下载完成，媒体文件已验证",
+                            )
+                            self.store.event("任务完成，媒体文件已验证")
+                    elif status["status"] in ("pending", "downloading"):
+                        self._safe_update_polled_task(
+                            task["id"], status="downloading", progress=status["progress"], message="远端正在下载"
+                        )
+                    elif status["status"] == "error":
+                        err_msg = (
+                            "115 离线下载失败，可稍后重试"
+                            if connection.get("kind") == "p115"
+                            else "远端下载失败，请先处理 CD2 中的失败任务再重试"
+                        )
+                        self._safe_update_polled_task(task["id"], status="failed", message=err_msg)
+                except Exception:
+                    self._safe_update_polled_task(task["id"], message="暂时无法核对远端状态，将在下一轮重试")
+        finally:
+            for rem_pair in remotes_cache.values():
+                rem_obj = rem_pair[0]
+                if rem_obj and hasattr(rem_obj, "close"):
+                    rem_obj.close()
 
     def ingest(self, sid, items, snapshot=None, finalize_init: bool = True, nickname: str = ""):
         sub = self.store.subscription(sid)
         if not sub:
             return
         baseline = not sub.get("initialized") and not sub.get("import_history", False)
-        if not sub.get("initialized") and finalize_init:
-            sub["baseline_date"] = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+        base_date_init = (
+            datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+            if (not sub.get("initialized") and finalize_init)
+            else None
+        )
         clean_nick = nickname or (snapshot.get("nickname", "") if isinstance(snapshot, dict) else "")
-        if clean_nick:
-            sub["nickname"] = clean_nick
-        if snapshot and finalize_init:
-            sub["snapshot"] = snapshot
-            sub["visibility_guard"] = sub.get("visibility_guard", False) or snapshot.get(
-                "visibility_gap", False
-            )
         with self.store.db() as db:
+            row_now = db.execute("SELECT data FROM subscriptions WHERE id=?", (sid,)).fetchone()
+            if not row_now:
+                return
+            latest_sub = json.loads(row_now[0])
+            baseline = not latest_sub.get("initialized") and not latest_sub.get("import_history", False)
+            if base_date_init and not latest_sub.get("initialized"):
+                latest_sub["baseline_date"] = base_date_init
+            if clean_nick:
+                latest_sub["nickname"] = clean_nick
+            if snapshot and finalize_init:
+                latest_sub["snapshot"] = snapshot
+                latest_sub["visibility_guard"] = latest_sub.get("visibility_guard", False) or snapshot.get(
+                    "visibility_gap", False
+                )
             for item in items:
                 item_status = "baseline" if baseline else "waiting"
-                if not baseline and sub.get("visibility_guard") and not sub.get("import_history"):
+                if not baseline and latest_sub.get("visibility_guard") and not latest_sub.get("import_history"):
                     try:
                         marked = datetime.strptime(item.get("marked_date", ""), "%Y-%m-%d").date().isoformat()
                     except ValueError:
                         marked = ""
-                    if not marked or marked == sub.get("baseline_date"):
+                    if not marked or marked == latest_sub.get("baseline_date"):
                         item_status = "needs_review"
-                    elif marked < sub.get("baseline_date", ""):
+                    elif marked < latest_sub.get("baseline_date", ""):
                         item_status = "baseline"
                 cover = safe_poster_url(item.get("cover", ""))
                 db.execute(
@@ -338,7 +358,7 @@ class Engine:
                         (cover, sid, item["subject_id"], cover),
                     )
             if finalize_init:
-                sub.update(
+                latest_sub.update(
                     initialized=True,
                     last_poll=time.time(),
                     message=(
@@ -352,10 +372,10 @@ class Engine:
                     ),
                 )
             else:
-                sub.update(
+                latest_sub.update(
                     message=f"已加载最新 {len(items)} 条，后台正在继续同步其余想看片单…",
                 )
-            db.execute("UPDATE subscriptions SET data=? WHERE id=?", (json.dumps(sub), sid))
+            db.execute("UPDATE subscriptions SET data=? WHERE id=?", (json.dumps(latest_sub), sid))
 
     def trigger_search_async(self):
         self.wake()
@@ -411,6 +431,8 @@ class Engine:
             with self.lock:
                 self._syncing_sids.discard(sid)
         if manual:
+            with self.store.db() as db:
+                db.execute("UPDATE watchlist SET last_search=0 WHERE subscription_id=? AND status='waiting'", (sid,))
             self.trigger_search_async()
 
     def sync_with_fast_preview(self, sid):
@@ -482,11 +504,41 @@ class Engine:
         if result_box["error"]:
             raise ValueError(result_box["error"])
 
+    def promote_ready_magnets_to_drive(self, downloader_id: str) -> int:
+        c = self.store.connection(downloader_id, private=True)
+        if not c or c["kind"] not in DRIVE_KINDS or not c["enabled"]:
+            return 0
+        root = c["config"].get("root", "/Cue影音")
+        promoted = 0
+        for row in self.store.watchlist():
+            if row["status"] != "ready_magnet" or not row.get("best_magnet"):
+                continue
+            try:
+                task = self.store.enqueue(row["title"], row["best_magnet"], downloader_id, root)
+                with self.store.db() as db:
+                    db.execute(
+                        "UPDATE watchlist SET status='queued', task_id=? WHERE id=?",
+                        (task["id"], row["id"]),
+                    )
+                promoted += 1
+            except Exception:
+                with self.store.db() as db:
+                    db.execute(
+                        "UPDATE watchlist SET status='waiting', last_search=0 WHERE id=?",
+                        (row["id"],),
+                    )
+        if promoted:
+            self.wake()
+        return promoted
+
     def search_waiting(self):
+        self._search_pending = True
         if not self._search_waiting_lock.acquire(blocking=False):
             return
         try:
-            self._search_waiting_inner()
+            while self._search_pending and not self.stop_event.is_set():
+                self._search_pending = False
+                self._search_waiting_inner()
         finally:
             self._search_waiting_lock.release()
 
@@ -495,7 +547,8 @@ class Engine:
         mode = self.store.get_setting("mode", "") or ("115" if drive_conns else "magnet")
         magnet_mode = mode == "magnet"
         for item in self.store.watchlist():
-            if item["status"] != "waiting" or time.time() - item["last_search"] < 6 * 3600:
+            now = time.time()
+            if item["status"] != "waiting" or now - item["last_search"] < 6 * 3600:
                 continue
             sub = self.store.subscription(item["subscription_id"])
             if not sub or not sub.get("enabled"):
@@ -503,37 +556,46 @@ class Engine:
             want_auto_dl = bool(sub.get("auto_download")) and bool(drive_conns)
             if not want_auto_dl and not magnet_mode:
                 continue
-            with self.store.db() as db:
-                db.execute("UPDATE watchlist SET last_search=? WHERE id=?", (time.time(), item["id"]))
-            candidate = choose_candidate(item["title"], item["year"], self.search(item["title"])["items"])
+            search_res = self.search(item["title"])
+            items_found = search_res.get("items") or []
+            had_error = bool(search_res.get("errors")) and not items_found
+            short_retry_ts = now - 6 * 3600 + 180
+            candidate = choose_candidate(item["title"], item["year"], items_found)
             if not candidate:
+                next_ts = short_retry_ts if had_error else now
+                with self.store.db() as db:
+                    db.execute("UPDATE watchlist SET last_search=? WHERE id=?", (next_ts, item["id"]))
                 continue
             if want_auto_dl:
                 try:
                     task = self.enqueue_resource(candidate["id"], sub.get("downloader_id", ""))
                     with self.store.db() as db:
                         db.execute(
-                            "UPDATE watchlist SET status='queued',task_id=? WHERE id=?",
-                            (task["id"], item["id"]),
+                            "UPDATE watchlist SET status='queued',task_id=?,last_search=? WHERE id=?",
+                            (task["id"], now, item["id"]),
                         )
                     self.wake()
                 except Exception:
+                    with self.store.db() as db:
+                        db.execute("UPDATE watchlist SET last_search=? WHERE id=?", (short_retry_ts, item["id"]))
                     self.store.event("订阅下载提交准备失败，保留片单等待下次重试")
             elif magnet_mode:
                 try:
                     magnet = self.resolve(candidate["id"])
                     with self.store.db() as db:
                         db.execute(
-                            "UPDATE watchlist SET status='ready_magnet',best_magnet=?,best_name=?,best_resolution=? WHERE id=?",
+                            "UPDATE watchlist SET status='ready_magnet',best_magnet=?,best_name=?,best_resolution=?,last_search=? WHERE id=?",
                             (
                                 magnet,
                                 candidate.get("name", candidate["title"]),
                                 int(candidate.get("resolution") or 0),
+                                now,
                                 item["id"],
                             ),
                         )
                 except Exception:
-                    pass
+                    with self.store.db() as db:
+                        db.execute("UPDATE watchlist SET last_search=? WHERE id=?", (short_retry_ts, item["id"]))
 
     def run(self):
         self.store.recover()

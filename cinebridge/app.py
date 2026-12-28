@@ -53,6 +53,9 @@ def extract_shortcut_candidates(query: str = "", text: str = "") -> list[str]:
             return
         if re.fullmatch(r"[\d\W_]+", s) or _UI_NOISE_RE.fullmatch(s):
             return
+        low = s.lower()
+        if low.startswith(("content-type", "content-disposition", "--boundary", "boundary=")):
+            return
         if any(
             bad in s
             for bad in ("http://", "https://", "magnet:?", "豆瓣评分", "人评价", "快捷指令", "截屏", "识别")
@@ -78,7 +81,7 @@ def extract_shortcut_candidates(query: str = "", text: str = "") -> list[str]:
             clean_ln = re.split(r"\s+[|｜/]\s+|\s+豆瓣\s*\d", clean_ln)[0].strip()
             if 2 <= len(clean_ln) <= 24 and not re.search(r"[。！？；，,]{2,}|@\w+", clean_ln):
                 _push(clean_ln)
-    return candidates[:4]
+    return candidates[:8]
 
 
 class Model(BaseModel):
@@ -230,14 +233,67 @@ def create_app(
     app.state.store, app.state.engine = store, engine
     static = Path(__file__).parent / "static"
 
+    def _is_same_origin(request: Request, origin: str) -> bool:
+        if (request.headers.get("sec-fetch-site") or "").strip().lower() == "cross-site":
+            return False
+        parsed = urlsplit(origin)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return False
+        o_host = parsed.hostname.lower()
+        o_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+
+        def _norm_netloc(raw_host: str, default_scheme: str) -> tuple[str, int]:
+            u = urlsplit(f"{default_scheme}://{raw_host.strip()}")
+            h = (u.hostname or "").lower()
+            p = u.port or (443 if default_scheme == "https" else 80)
+            return h, p
+
+        req_host = (request.headers.get("host") or "").strip()
+        if req_host:
+            rh, rp = _norm_netloc(req_host, parsed.scheme)
+            if (o_host, o_port) == (rh, rp):
+                return True
+
+        client_ip = (request.client.host if request.client else "") or ""
+        is_trusted_proxy = client_ip in ("127.0.0.1", "::1", "testclient") or client_ip.startswith(
+            ("10.", "192.168.", "172.16.", "172.17.", "172.18.", "172.19.", "172.2", "172.30.", "172.31.", "100.")
+        )
+        if is_trusted_proxy:
+            xfh = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+            xfp = (request.headers.get("x-forwarded-proto") or parsed.scheme).split(",")[0].strip().lower()
+            if xfh:
+                fh, fp = _norm_netloc(xfh, xfp if xfp in ("http", "https") else parsed.scheme)
+                if o_host == fh and (o_port == fp or ":" not in xfh):
+                    return True
+            if req_host:
+                rh, _ = _norm_netloc(req_host, parsed.scheme)
+                if o_host == rh:
+                    return True
+        return False
+
+    class _CollapseSlashesMiddleware:
+        def __init__(self, asgi_app):
+            self.app = asgi_app
+
+        async def __call__(self, scope, receive, send):
+            if scope.get("type") == "http":
+                raw_path = scope.get("path", "")
+                if "//" in raw_path:
+                    scope = dict(scope)
+                    scope["path"] = re.sub(r"/+", "/", raw_path)
+                    if "raw_path" in scope and isinstance(scope["raw_path"], (bytes, bytearray)):
+                        rp_bytes = bytes(scope["raw_path"])
+                        q_idx = rp_bytes.find(b"?")
+                        p_part = rp_bytes[:q_idx] if q_idx >= 0 else rp_bytes
+                        q_part = rp_bytes[q_idx:] if q_idx >= 0 else b""
+                        scope["raw_path"] = re.sub(rb"/+", b"/", p_part) + q_part
+            await self.app(scope, receive, send)
+
     @app.middleware("http")
     async def protect(request: Request, call_next):
         if request.url.path.startswith("/api/"):
             origin = request.headers.get("origin")
-            if origin and (
-                urlsplit(origin).netloc != request.headers.get("host")
-                or urlsplit(origin).scheme not in ("http", "https")
-            ):
+            if origin and not _is_same_origin(request, origin):
                 return JSONResponse({"detail": "不允许跨站请求"}, status_code=403)
             if request.method in ("POST", "PUT", "PATCH"):
                 size = 0
@@ -255,10 +311,11 @@ def create_app(
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
         )
-        if (
-            request.url.path.startswith("/api/posters/") or request.url.path.startswith("/static/posters/")
-        ) and response.status_code == 200:
+        req_p = request.url.path
+        if (req_p.startswith("/api/posters/") or req_p.startswith("/static/posters/")) and response.status_code == 200:
             response.headers["Cache-Control"] = "public, max-age=604800"
+        elif req_p.startswith("/static/") and req_p.endswith((".js", ".css", ".svg")) and response.status_code == 200:
+            response.headers["Cache-Control"] = "public, max-age=86400"
         else:
             response.headers["Cache-Control"] = "no-store"
         return response
@@ -425,6 +482,7 @@ def create_app(
                 woke = True
             elif action == "cancel" and task["status"] == "queued":
                 store.update_task(tid, status="cancelled", message="已取消本地待提交任务")
+                store.release_watchlist_task(tid)
             else:
                 raise ValueError("当前状态不允许此操作；已提交任务请在 115 网盘或下载端中处理")
             updated = store.task(tid)
@@ -468,17 +526,18 @@ def create_app(
     @app.post("/api/subscriptions")
     def subscription_save(body: Subscription):
         _guard_demo()
-        if body.auto_download:
-            c = store.connection(body.downloader_id)
-            if not c or c["kind"] not in DRIVE_KINDS or not c["enabled"]:
-                raise ValueError("自动下载需要已启用的 115 连接")
-        if body.id:
-            old = store.subscription(body.id)
-            if not old:
-                raise ValueError("订阅不存在")
-            if old["user_id"] != body.user_id or set(old["statuses"]) != set(body.statuses):
-                raise ValueError("变更账号或片单范围请新建订阅，避免混用历史基线")
-        return store.save_subscription(body.model_dump(exclude_none=True))
+        with engine.lock:
+            if body.auto_download:
+                c = store.connection(body.downloader_id)
+                if not c or c["kind"] not in DRIVE_KINDS or not c["enabled"]:
+                    raise ValueError("自动下载需要已启用的 115 连接")
+            if body.id:
+                old = store.subscription(body.id)
+                if not old:
+                    raise ValueError("订阅不存在")
+                if old["user_id"] != body.user_id or set(old["statuses"]) != set(body.statuses):
+                    raise ValueError("变更账号或片单范围请新建订阅，避免混用历史基线")
+            return store.save_subscription(body.model_dump(exclude_none=True))
 
     @app.post("/api/subscriptions/{sid}/sync")
     def subscription_sync(sid: str):
@@ -500,14 +559,16 @@ def create_app(
     @app.post("/api/watchlist/watch-all")
     def watchlist_watch_all():
         _guard_demo()
-        updated = store.watch_all_baseline()
+        with engine.lock:
+            updated = store.watch_all_baseline()
         engine.trigger_search_async()
         return {"ok": True, "updated": updated}
 
     @app.post("/api/watchlist/{wid}/watch")
     def watchlist_watch_one(wid: str):
         _guard_demo()
-        row = store.watch_item(wid)
+        with engine.lock:
+            row = store.watch_item(wid)
         cover = row.pop("cover", "")
         row["poster"] = f"/api/posters/{row['subject_id']}" if cover else None
         engine.trigger_search_async()
@@ -605,7 +666,7 @@ def create_app(
         p115s = [c for c in conns if c["kind"] == "p115"]
         return p115s[0] if p115s else (conns[0] if conns else None)
 
-    shortcut_file = Path(__file__).parent / "shortcuts" / "Cue识屏入库.shortcut"
+    shortcut_file = Path(__file__).parent / "shortcuts" / "cue.shortcut"
 
     @app.get("/api/cue/state")
     def cue_state():
@@ -662,53 +723,59 @@ def create_app(
     @app.post("/api/cue/mode")
     def cue_set_mode(body: CueModeBody):
         _guard_demo()
-        store.set_setting("mode", body.mode)
-        if body.setup_done:
-            store.set_setting("setup_done", "1")
-        # Sync existing Douban subscription auto_download flag seamlessly
-        drive = _active_drive()
-        subs = store.subscriptions()
-        if subs:
-            sub = dict(subs[0])
-            if body.mode == "115" and drive:
-                sub["auto_download"] = True
-                sub["downloader_id"] = drive["id"]
-            elif body.mode == "magnet":
-                sub["auto_download"] = False
-            store.save_subscription(sub)
+        promote_drive_id = ""
+        with engine.lock:
+            store.set_setting("mode", body.mode)
+            if body.setup_done:
+                store.set_setting("setup_done", "1")
+            drive = _active_drive()
+            subs = store.subscriptions()
+            if subs:
+                sub = dict(subs[0])
+                if body.mode == "115" and drive:
+                    sub["auto_download"] = True
+                    sub["downloader_id"] = drive["id"]
+                    promote_drive_id = drive["id"]
+                elif body.mode == "magnet":
+                    sub["auto_download"] = False
+                store.save_subscription(sub)
+        if promote_drive_id:
+            engine.promote_ready_magnets_to_drive(promote_drive_id)
+            engine.trigger_search_async()
         return cue_state()
 
     @app.post("/api/cue/douban")
     def cue_save_douban(body: CueDoubanBody):
         _guard_demo()
         uid = extract_douban_user_id(body.input)
-        drive = _active_drive()
-        mode = store.get_setting("mode", "") or ("115" if drive else "magnet")
-        auto_dl = bool(drive) and mode == "115"
-        subs = store.subscriptions()
-        if subs and subs[0]["user_id"] == uid:
-            sub = store.save_subscription(
-                {
-                    **subs[0],
-                    "enabled": body.enabled,
-                    "auto_download": auto_dl,
-                    "downloader_id": drive["id"] if auto_dl else "",
-                }
-            )
-        else:
-            for old in subs:
-                store.delete_subscription(old["id"])
-            sub = store.save_subscription(
-                {
-                    "name": "我的豆瓣想看",
-                    "user_id": uid,
-                    "statuses": ["wish"],
-                    "auto_download": auto_dl,
-                    "import_history": False,
-                    "downloader_id": drive["id"] if auto_dl else "",
-                    "enabled": body.enabled,
-                }
-            )
+        with engine.lock:
+            drive = _active_drive()
+            mode = store.get_setting("mode", "") or ("115" if drive else "magnet")
+            auto_dl = bool(drive) and mode == "115"
+            subs = store.subscriptions()
+            if subs and subs[0]["user_id"] == uid:
+                sub = store.save_subscription(
+                    {
+                        **subs[0],
+                        "enabled": body.enabled,
+                        "auto_download": auto_dl,
+                        "downloader_id": drive["id"] if auto_dl else "",
+                    }
+                )
+            else:
+                for old in subs:
+                    store.delete_subscription(old["id"])
+                sub = store.save_subscription(
+                    {
+                        "name": "我的豆瓣想看",
+                        "user_id": uid,
+                        "statuses": ["wish"],
+                        "auto_download": auto_dl,
+                        "import_history": False,
+                        "downloader_id": drive["id"] if auto_dl else "",
+                        "enabled": body.enabled,
+                    }
+                )
         sync_error = ""
         if body.enabled:
             try:
@@ -723,8 +790,9 @@ def create_app(
     @app.delete("/api/cue/douban")
     def cue_delete_douban():
         _guard_demo()
-        for old in store.subscriptions():
-            store.delete_subscription(old["id"])
+        with engine.lock:
+            for old in store.subscriptions():
+                store.delete_subscription(old["id"])
         return {"ok": True}
 
     @app.delete("/api/cue/115")
@@ -759,33 +827,35 @@ def create_app(
         root = (body.root or "/Cue影音").strip() or "/Cue影音"
         if not root.startswith("/"):
             root = "/" + root
-        # Save or update native p115 connection
-        existing = [c for c in store.connections() if c["kind"] == "p115"]
-        cid = existing[0]["id"] if existing else "p115-direct"
-        conn = store.save_connection(
-            {
-                "id": cid,
-                "name": f"115 · {res['account']}",
-                "kind": "p115",
-                "config": {
-                    "cookie": res["cookie"],
-                    "account": res["account"],
-                    "uid": res["user_id"],
-                    "root": root,
-                },
-                "enabled": True,
-            }
-        )
-        # 扫码绑定时不再强行在网盘根目录预建 /Cue影音，留到真正首次下载任务入库时按用户选定目录创建
-        store.set_setting("mode", "115")
-        store.set_setting("setup_done", "1")
-        # Auto-enable Douban auto_download if a subscription already exists
-        subs = store.subscriptions()
-        if subs:
-            sub = dict(subs[0])
-            sub["auto_download"] = True
-            sub["downloader_id"] = cid
-            store.save_subscription(sub)
+        with engine.lock:
+            existing = [c for c in store.connections() if c["kind"] == "p115"]
+            cid = existing[0]["id"] if existing else "p115-direct"
+            conn = store.save_connection(
+                {
+                    "id": cid,
+                    "name": f"115 · {res['account']}",
+                    "kind": "p115",
+                    "config": {
+                        "cookie": res["cookie"],
+                        "account": res["account"],
+                        "uid": res["user_id"],
+                        "root": root,
+                    },
+                    "enabled": True,
+                }
+            )
+            store.set_setting("mode", "115")
+            store.set_setting("setup_done", "1")
+            subs = store.subscriptions()
+            has_sub = bool(subs)
+            if subs:
+                sub = dict(subs[0])
+                sub["auto_download"] = True
+                sub["downloader_id"] = cid
+                store.save_subscription(sub)
+        if has_sub:
+            engine.promote_ready_magnets_to_drive(cid)
+            engine.trigger_search_async()
         return {"state": "confirmed", "account": res["account"], "connection": conn}
 
     @app.get("/api/115/folders")
@@ -841,12 +911,32 @@ def create_app(
                 payload = _json.loads(raw_bytes.decode("utf-8", errors="replace") or "{}")
                 body = ShortcutBody(**payload)
                 q_val, t_val, auto_enq = body.query, body.text, body.auto_enqueue
+            elif "multipart/form-data" in ctype:
+                from email.parser import BytesParser
+                from email.policy import default as _email_default
+
+                mime_raw = f"Content-Type: {request.headers.get('content-type')}\r\n\r\n".encode("latin-1", "ignore") + raw_bytes
+                msg_obj = BytesParser(policy=_email_default).parsebytes(mime_raw)
+                fields: dict[str, str] = {}
+                if msg_obj.is_multipart():
+                    for part in msg_obj.iter_parts():
+                        if part.get_content_disposition() == "form-data":
+                            pname = part.get_param("name", header="content-disposition")
+                            if pname:
+                                pbytes = part.get_payload(decode=True) or b""
+                                fields[str(pname)] = pbytes.decode("utf-8", errors="replace")
+                q_val = (fields.get("query") or "")[:300]
+                t_val = (fields.get("text") or "")[:20000]
+                if "auto_enqueue" in fields:
+                    auto_enq = fields["auto_enqueue"].strip().lower() not in ("0", "false", "no")
             else:
                 from urllib.parse import parse_qs as _pqs
 
                 parsed_form = _pqs(raw_bytes.decode("utf-8", errors="replace"), keep_blank_values=True)
                 q_val = (parsed_form.get("query") or [""])[0][:300]
                 t_val = (parsed_form.get("text") or [""])[0][:20000]
+                if "auto_enqueue" in parsed_form:
+                    auto_enq = (parsed_form["auto_enqueue"][0] or "").strip().lower() not in ("0", "false", "no")
                 if not q_val and not t_val and raw_bytes:
                     t_val = raw_bytes.decode("utf-8", errors="replace")[:20000]
         except Exception:
@@ -865,6 +955,7 @@ def create_app(
         chosen = None
         matched_query = ""
         last_err = ""
+        fallback_pair: tuple[dict, str] | None = None
         for cand in cands:
             res = engine.search(cand)
             items = res.get("items") or []
@@ -877,18 +968,19 @@ def create_app(
                 chosen = strict
                 matched_query = cand
                 break
-            ranked = sorted(
-                items,
-                key=lambda r: (
-                    int(r.get("resolution") or 0),
-                    1 if re.search(r"中字|中文字幕|国语|简繁|双语", str(r.get("name") or "")) else 0,
-                    int(r.get("size") or 0),
-                ),
-                reverse=True,
-            )
-            chosen = ranked[0]
-            matched_query = cand
-            break
+            if fallback_pair is None:
+                ranked = sorted(
+                    items,
+                    key=lambda r: (
+                        int(r.get("resolution") or 0),
+                        1 if re.search(r"中字|中文字幕|国语|简繁|双语", str(r.get("name") or "")) else 0,
+                        int(r.get("size") or 0),
+                    ),
+                    reverse=True,
+                )
+                fallback_pair = (ranked[0], cand)
+        if not chosen and fallback_pair:
+            chosen, matched_query = fallback_pair
         if not chosen:
             return _err_out(last_err or f"暂未找到《{cands[0]}》的高清片源")
 
@@ -944,7 +1036,7 @@ def create_app(
         return FileResponse(
             shortcut_file,
             media_type="application/octet-stream",
-            filename="Cue识屏入库.shortcut",
+            filename="Cue.shortcut",
         )
 
     @app.get("/api/diagnostics")
@@ -986,4 +1078,5 @@ def create_app(
         return FileResponse(static / "index.html")
 
     app.mount("/static", StaticFiles(directory=static), name="static")
+    app.add_middleware(_CollapseSlashesMiddleware)
     return app

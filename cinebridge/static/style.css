@@ -393,6 +393,7 @@ body.has-dialog .dock-wrap {
   width: 100%;
   height: 100%;
   transform-style: preserve-3d;
+  pointer-events: none;
 }
 
 .cf-card {
@@ -1912,7 +1913,31 @@ dialog::backdrop {
     bottom: 122px;
   }
   .glass-drawer-backdrop {
-    padding: 52px 10px 114px;
+    padding: 52px 10px calc(114px + env(safe-area-inset-bottom, 0px));
+  }
+  body.is-demo #sync-douban-top {
+    display: none;
+  }
+  .topbar-inner {
+    padding: 0 14px;
+    gap: 8px;
+  }
+  .topbar-actions {
+    gap: 2px;
+    min-width: 0;
+  }
+  .top-status,
+  .top-link {
+    padding: 0 8px;
+    font-size: 12.5px;
+  }
+  #mode-label {
+    max-width: 132px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .dock-wrap {
+    bottom: calc(10px + env(safe-area-inset-bottom, 0px));
   }
   .glass-drawer {
     max-height: calc(100dvh - 170px);
@@ -1942,8 +1967,33 @@ dialog::backdrop {
   }
 }
 
-/* 手机软键盘弹起紧凑态（零叠字、零削顶穿帮） */
-@media (max-height: 560px) {
+/* iPhone SE 等紧凑竖屏（540~700px 高）：完整保留标题与舞台呼吸感 */
+@media (max-height: 700px) and (max-width: 640px) {
+  .topbar-inner {
+    height: 48px;
+  }
+  .home-canvas {
+    padding-bottom: 96px;
+    gap: 8px;
+  }
+  .hero-title {
+    font-size: 24px;
+  }
+  .hero-sub {
+    margin-top: 4px;
+    font-size: 12.5px;
+  }
+  .cf-viewport {
+    height: 266px;
+  }
+  .cf-card {
+    width: 158px;
+    border-radius: 15px;
+  }
+}
+
+/* 极矮横屏或手机软键盘弹起紧凑态（零叠字、零削顶穿帮） */
+@media (max-height: 470px) {
   .topbar-inner {
     height: 42px;
   }

@@ -86,6 +86,10 @@ def parser():
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            reconf(encoding="utf-8", errors="replace")
     args = parser().parse_args()
     directory = Path(args.data)
     if args.command in ("serve", "token"):
@@ -99,7 +103,7 @@ def main():
 
         from .app import create_app
 
-        print(f"Cue → http://{args.host}:{args.port}", flush=True)
+        print(f"Cue -> http://{args.host}:{args.port}", flush=True)
         print("本地模式，无需登录", flush=True)
         uvicorn.run(
             create_app(directory), host=args.host, port=args.port, access_log=False, log_level="warning"
@@ -237,6 +241,13 @@ def main():
                         print("部分资源源搜索失败，请检查连接", file=sys.stderr)
                 else:
                     print(json.dumps(result, ensure_ascii=False, indent=2))
-    except (ValueError, OSError, httpx.HTTPError):
-        print("操作失败：请检查参数与本地服务连接。可用 --help 查看命令。", file=sys.stderr)
+    except ValueError as exc:
+        msg = str(exc).strip() or "请检查参数与本地服务连接"
+        print(f"操作失败：{msg}", file=sys.stderr)
+        raise SystemExit(1) from None
+    except EOFError:
+        print("操作失败：当前终端无法交互输入令牌，请改用 --token-file 或 --no-token。", file=sys.stderr)
+        raise SystemExit(1) from None
+    except (OSError, httpx.HTTPError):
+        print("操作失败：无法连接本地服务，请确认 Cue 已启动并检查参数。可用 --help 查看命令。", file=sys.stderr)
         raise SystemExit(1) from None

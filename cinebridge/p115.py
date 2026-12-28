@@ -11,6 +11,8 @@ import time
 
 import httpx
 
+from .connectors import _TLS_CTX
+
 MEDIA_EXTS = {
     ".mkv", ".mp4", ".avi", ".mov", ".m4v", ".ts", ".m2ts", ".iso", ".wmv", ".flv", ".webm", ".rmvb"
 }
@@ -30,6 +32,7 @@ def _http_client(cookie: str = "") -> httpx.Client:
     if cookie:
         headers["Cookie"] = cookie
     return httpx.Client(
+        verify=_TLS_CTX,
         timeout=httpx.Timeout(12.0, connect=5.0),
         follow_redirects=True,
         trust_env=False,
@@ -79,7 +82,7 @@ def qr_poll(uid: str, time_val: int, sign: str, app: str = "alipaymini") -> dict
             )
             r.raise_for_status()
             obj = r.json()
-        except httpx.TimeoutException:
+        except httpx.RequestError:
             return {"state": "waiting", "message": "等待手机扫码"}
 
         if not obj.get("state"):
@@ -98,16 +101,24 @@ def qr_poll(uid: str, time_val: int, sign: str, app: str = "alipaymini") -> dict
         if status != 2:
             return {"state": "waiting", "message": "等待确认"}
 
-        login_r = http.post(
-            f"https://passportapi.115.com/app/1.0/{app}/1.0/login/qrcode",
-            data={"account": uid, "app": app},
-        )
-        login_r.raise_for_status()
-        login_obj = login_r.json()
+        try:
+            login_r = http.post(
+                f"https://passportapi.115.com/app/1.0/{app}/1.0/login/qrcode",
+                data={"account": uid, "app": app},
+            )
+            login_r.raise_for_status()
+            login_obj = login_r.json()
+        except Exception:
+            return {"state": "expired", "message": "115 登录确认超时，请点击刷新重试"}
         ldata = login_obj.get("data") or {}
         cookie_map = ldata.get("cookie") or {}
         if not login_obj.get("state") or not cookie_map.get("UID"):
-            raise ValueError("115 登录确认失败，请重新扫码")
+            err_hint = str(login_obj.get("error") or login_obj.get("message") or "").strip()
+            suffix = f"（{err_hint}）" if err_hint else ""
+            return {
+                "state": "expired",
+                "message": f"115 登录确认未通过{suffix}，请刷新二维码或切换登录通道重试",
+            }
         cookie_str = "; ".join(f"{k}={v}" for k, v in cookie_map.items() if v)
         user_name = str(ldata.get("user_name") or ldata.get("user_id") or "我的 115")
         user_id = str(ldata.get("user_id") or str(cookie_map.get("UID", "")).split("_")[0])
@@ -132,6 +143,7 @@ class P115Direct:
         self._uid = self._parse_uid(self.cookie)
         self._cid_cache: dict[str, str] = {"/": "0"}
         self._sign_cache: tuple[str, int, float] | None = None
+        self._task_pages_cache: dict[int, tuple[list[dict], int]] = {}
 
     def close(self):
         if self._own_http:
@@ -245,7 +257,7 @@ class P115Direct:
                 else:
                     # Directory may already exist concurrently; re-list to find it.
                     for e in self._list_by_cid(cid, limit=500):
-                        if "fid" not in e and str(e.get("n") or "") == part:
+                        if "fid" not in e and bool(e.get("cid")) and str(e.get("n") or "") == part:
                             found = str(e["cid"])
                             break
                     if not found:
@@ -303,17 +315,29 @@ class P115Direct:
         if not obj.get("state") and int(obj.get("errcode") or 0) != 10008:
             raise ValueError(f"115 离线添加失败：{obj.get('error_msg') or obj.get('errtype') or '请检查 115 离线配额'}")
 
-    def status(self, info_hash: str, folder: str = "") -> dict:
+    def _fetch_task_page(self, page: int) -> tuple[list[dict], int]:
+        if page in self._task_pages_cache:
+            return self._task_pages_cache[page]
         sign, ts = self._offline_sign()
+        r = self.http.post(
+            "https://115.com/web/lixian/?ct=lixian&ac=task_lists",
+            data={"page": str(page), "uid": self._uid, "sign": sign, "time": str(ts)},
+        )
+        r.raise_for_status()
+        obj = r.json()
+        tasks = obj.get("tasks") or []
+        page_count = max(1, min(int(obj.get("page_count") or 1), 10))
+        res = (tasks, page_count)
+        self._task_pages_cache[page] = res
+        return res
+
+    def status(self, info_hash: str, folder: str = "") -> dict:
         target = (info_hash or "").lower()
-        for page in (1, 2):
-            r = self.http.post(
-                "https://115.com/web/lixian/?ct=lixian&ac=task_lists",
-                data={"page": str(page), "uid": self._uid, "sign": sign, "time": str(ts)},
-            )
-            r.raise_for_status()
-            obj = r.json()
-            tasks = obj.get("tasks") or []
+        page = 1
+        max_page = 10
+        while page <= max_page:
+            tasks, page_count = self._fetch_task_page(page)
+            max_page = min(page_count, 10)
             for t in tasks:
                 h = str(t.get("info_hash") or "").lower()
                 if h == target:
@@ -326,8 +350,11 @@ class P115Direct:
                     if st == 1:
                         return {"status": "downloading", "progress": pct}
                     return {"status": "pending", "progress": pct}
-            if len(tasks) < 30:
+            if not tasks or len(tasks) < 30:
                 break
+            page += 1
+        if folder and self.media_files(folder):
+            return {"status": "finished", "progress": 100.0}
         return {"status": "unknown", "progress": 0.0}
 
     def media_files(self, folder: str) -> list[str]:
@@ -345,7 +372,7 @@ class P115Direct:
                     walk(it["path"], depth + 1)
                 else:
                     ext = posixpath.splitext(it["name"])[1].lower()
-                    if ext in MEDIA_EXTS:
+                    if ext in MEDIA_EXTS and int(it.get("size") or 0) > 0:
                         found.append(it["path"])
 
         walk(folder, 0)
