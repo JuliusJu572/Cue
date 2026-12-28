@@ -62,6 +62,11 @@ def test_demo_mode_allows_search_and_blocks_all_private_mutations(tmp_path):
     )
     client = TestClient(app)
 
+    r_home = client.get("/")
+    csp = r_home.headers.get("content-security-policy", "")
+    assert "script-src 'self'" in csp
+    assert "style-src 'self' 'unsafe-inline'" in csp
+
     st = client.get("/api/cue/state").json()
     assert st["demo_mode"] is True
     assert st["mode"] == "magnet"
