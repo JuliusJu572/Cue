@@ -1,5 +1,6 @@
 import contextlib
 import json
+import os
 import re
 import threading
 import time
@@ -59,11 +60,16 @@ class Engine:
         self.wake_event.set()
 
     def _builtin_source_conn(self) -> dict:
+        tok = (
+            os.environ.get("CUE_DEFAULT_GATEWAY_TOKEN")
+            or os.environ.get("CUE_SOURCE_TOKEN")
+            or ""
+        ).strip()
         return {
             "id": BUILTIN_SOURCE_ID,
             "name": "云端片源网关",
             "kind": "gateway",
-            "config": {"url": self.default_gateway or DEFAULT_PUBLIC_GATEWAY, "token": ""},
+            "config": {"url": self.default_gateway or DEFAULT_PUBLIC_GATEWAY, "token": tok},
             "enabled": True,
         }
 
