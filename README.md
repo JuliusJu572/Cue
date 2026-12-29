@@ -67,9 +67,15 @@ flowchart LR
 
 ## 两分钟部署启动
 
-### 1. macOS / Linux 一行命令启动（免装 Docker、免配 Python）
+### 1. macOS 桌面版（原生菜单栏应用 · Apple 官方公证开箱即用）
 
-打开系统「**终端（Terminal）**」，粘贴回车即可自动配置独立环境并弹出网页（后续再次运行同一条命令会自动检测并升级新版本）：
+无需打开终端、无需安装 Docker 或 Python，下载 `.dmg` 拖入 `Applications` 双击即可常驻右上角菜单栏并自动打开主界面：
+
+- **国内高速直下（免代理）**：[**下载 Cue-Mac.dmg**](https://cue.mukicheung.com/Cue-Mac.dmg)
+- **GitHub 官方源**：[前往 Releases 下载 `Cue-Mac-v2.1.0.dmg`](https://github.com/Mukicheung/Cue/releases/latest)
+
+<details>
+<summary>偏好命令行或运行在 Linux 服务器？展开查看一行命令部署</summary>
 
 ```bash
 # 国内高速直连（免代理，推荐）
@@ -79,21 +85,34 @@ curl -fsSL https://cue.mukicheung.com/install.sh | bash
 curl -fsSL https://raw.githubusercontent.com/Mukicheung/Cue/main/scripts/install.sh | bash
 ```
 
-> 也可从右侧 [Releases](https://github.com/Mukicheung/Cue/releases/latest) 下载 `Cue-Mac.zip`，解压后双击 `Cue-Mac.command` 启动。
+</details>
 
-### 2. Windows 一行命令启动（免装 Docker、免配 Python）
+### 2. Windows 桌面版（原生系统托盘应用 · 零黑框解压即用）
 
-打开系统「**PowerShell**」，粘贴回车即可自动准备绿色运行环境并唤起浏览器：
+无需配环境、无黑色命令行窗口，下载解压后双击 `Cue.exe` 即可常驻右下角系统托盘并自动唤起网页（支持开机静默自启）：
+
+- **国内高速直下（免代理）**：[**下载 Cue-Windows.zip**](https://cue.mukicheung.com/Cue-Windows.zip)
+- **GitHub 官方源**：[前往 Releases 下载 `Cue-Windows-x64-v2.1.0.zip`](https://github.com/Mukicheung/Cue/releases/latest)
+
+<details>
+<summary>偏好 PowerShell 一行命令安装或升级？展开查看</summary>
 
 ```powershell
 irm https://cue.mukicheung.com/install.ps1 | iex
 ```
 
-> 也可从右侧 [Releases](https://github.com/Mukicheung/Cue/releases/latest) 下载 `Cue-Windows.bat` 双击运行。
+</details>
 
-### 3. 飞牛 NAS（fnOS）· 极空间（ZOS）· 绿联 NAS（UGOS Pro）部署
+### 3. 飞牛 NAS（fnOS）原生一键套件（免 Docker · 桌面图标直开）
 
-这三款国产 NAS 均内置图形化 **Docker Compose**，无需敲命令行。打开桌面「**Docker → Compose / 项目 → 新增项目**」，粘贴以下配置点构建启动即可（国内家庭宽带免代理直拉 `x86_64` / `ARM64` 双架构镜像）：
+飞牛用户无需折腾 Docker 网络，下载 `.fpk` 套件包后，打开飞牛桌面「**应用中心 → 左下角手动安装**」上传即可离线秒装，安装完成后飞牛桌面直接生成 **Cue** 快捷图标：
+
+- **国内高速直下（免代理）**：[**下载 Cue-fnOS.fpk**](https://cue.mukicheung.com/Cue-fnOS.fpk)
+- **GitHub 官方源**：[前往 Releases 下载 `Cue-fnOS-x86_64-v2.1.0.fpk`](https://github.com/Mukicheung/Cue/releases/latest)
+
+### 4. 极空间（ZOS）· 绿联 NAS（UGOS Pro）· 飞牛 Docker Compose 部署
+
+国产 NAS 均内置图形化 **Docker Compose**，无需敲命令行。打开桌面「**Docker → Compose / 项目 → 新增项目**」，粘贴以下配置点构建启动即可（国内家庭宽带免代理直拉 `x86_64` / `ARM64` 双架构镜像；启动后浏览器打开 `http://你的NAS局域网IP:8766`，请勿使用 `172.17/18.x.x` 容器内部 IP）：
 
 ```yaml
 services:
@@ -112,7 +131,7 @@ volumes:
   cue-data:
 ```
 
-### 4. 群晖 DSM · 威联通 QNAP · Unraid · 软路由 iStoreOS / 通用 Docker
+### 5. 群晖 DSM · 威联通 QNAP · Unraid · 软路由 iStoreOS / 通用 Docker
 
 任何支持 Docker 的 NAS、软路由、CasaOS、1Panel 或 Linux 主机均可直接一行命令拉起常驻：
 
@@ -202,6 +221,7 @@ Cue 采用纯 Python（FastAPI + SQLite + 原生无构建前端）极简架构�
 ## 隐私与安全
 
 - 所有 115 登录态、私有源凭据与观影记录 `100%` 仅保存在你自己的设备本地数据目录（默认 `~/.local/share/cinebridge` 或容器 `/data`），经本机随机密钥 `Fernet (AES-128-CBC + HMAC-SHA256)` 加密存储。
+- **局域网免密与外网自动挡门**：本机、家庭局域网与 Tailscale 组网默认零密码直开；来自公网 IP 或外部域名的远程访问默认自动拦截保护，如需远程使用可在局域网「设置 → 外网访问保护」开启个人访问密码。
 - 零遥测、零个人数据上传。安全策略详见 [`SECURITY.md`](./SECURITY.md)。
 
 ## 免责声明
