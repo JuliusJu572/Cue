@@ -943,7 +943,13 @@ class DoubanSource:
                 count = 0
                 page_tombstones = 0
                 for item in containers:
-                    a = item.select_one('.title a[href*="/subject/"], a[href*="/subject/"]')
+                    a_links = item.select('a[href*="/subject/"]')
+                    a = (
+                        item.select_one('.title a[href*="/subject/"]')
+                        or item.select_one('.info a[href*="/subject/"]')
+                        or next((el for el in a_links if el.get_text(" ", strip=True)), None)
+                        or (a_links[0] if a_links else None)
+                    )
                     if not a:
                         item_txt = item.get_text(" ", strip=True)
                         if re.search(r"条目不存在|已不存在|已删除|不可见|私密", item_txt) or (
@@ -957,14 +963,33 @@ class DoubanSource:
                     match = re.search(r"/subject/(\d+)/", a.get("href", ""))
                     if not match:
                         raise ValueError("豆瓣条目 ID 无效")
-                    titles = [v.strip() for v in a.get_text(" ", strip=True).split(" / ")]
+                    raw_title = a.get_text(" ", strip=True)
+                    if not raw_title:
+                        raw_title = (a.get("title") or "").strip()
+                    if not raw_title:
+                        for el in a_links:
+                            cand_t = el.get_text(" ", strip=True) or (el.get("title") or "").strip()
+                            if cand_t:
+                                raw_title = cand_t
+                                break
+                    if not raw_title:
+                        img_alt = item.select_one("img[alt]")
+                        if img_alt:
+                            raw_title = (img_alt.get("alt") or "").strip()
+                    titles = [v.strip() for v in raw_title.split(" / ") if v.strip()]
+                    primary_title = titles[0] if titles else raw_title.strip()
+                    if not primary_title:
+                        tombstones += 1
+                        page_tombstones += 1
+                        self.snapshot["visibility_gap"] = True
+                        continue
                     intro = item.select_one(".intro")
                     year = re.search(r"(?<!\d)((?:19|20)\d{2})(?!\d)", intro.get_text() if intro else "")
                     items.setdefault(
                         match[1],
                         {
                             "subject_id": match[1],
-                            "title": titles[0],
+                            "title": primary_title,
                             "year": int(year[1]) if year else None,
                             "douban_status": status,
                             "cover": douban_cover(item),
