@@ -253,33 +253,58 @@ BROWSER_UA = (
 )
 
 
+def _stream_poster_once(h_client, url: str, limit: int) -> bytes:
+    headers = {"Referer": "https://movie.douban.com/", "User-Agent": BROWSER_UA, "Accept": "image/*"}
+    poster_timeout = httpx.Timeout(6.0, connect=3.0)
+    with h_client.stream("GET", url, headers=headers, timeout=poster_timeout) as response:
+        if response.status_code != 200:
+            raise ValueError("海报下载失败")
+        ctype = response.headers.get("content-type", "").split(";")[0].strip().lower()
+        if not ctype.startswith("image/"):
+            raise ValueError("海报类型不正确")
+        result = bytearray()
+        for block in response.iter_bytes():
+            result.extend(block)
+            if len(result) > limit:
+                raise ValueError("海报超过大小限制")
+        if not result:
+            raise ValueError("海报为空")
+        return bytes(result)
+
+
 def fetch_poster(url, http=None, limit=5 * 1024 * 1024):
     """Download a Douban poster. Only validated doubanio hosts are contacted; no redirects."""
     url = safe_poster_url(url)
     if not url:
         raise ValueError("海报地址不受信任")
+    custom = http is not None or client is not _DEFAULT_CLIENT_FN
     own = http is None
-    http = http or pooled_client()
+    if custom:
+        h_inst = http or pooled_client()
+        try:
+            return _stream_poster_once(h_inst, url, limit)
+        finally:
+            if own:
+                h_inst.close()
+
+    host = urlsplit(url).hostname or ""
+    if _classify_resolved_ip(host) == "fake_ip":
+        p_url = _discover_system_http_proxy(allow_port_probe=True)
+        if p_url:
+            try:
+                return _stream_poster_once(_get_proxy_client(p_url, ua=BROWSER_UA), url, limit)
+            except httpx.TransportError:
+                pass
+    h_inst = pooled_client()
     try:
-        headers = {"Referer": "https://movie.douban.com/", "User-Agent": BROWSER_UA, "Accept": "image/*"}
-        poster_timeout = httpx.Timeout(6.0, connect=3.0)
-        with http.stream("GET", url, headers=headers, timeout=poster_timeout) as response:
-            if response.status_code != 200:
-                raise ValueError("海报下载失败")
-            ctype = response.headers.get("content-type", "").split(";")[0].strip().lower()
-            if not ctype.startswith("image/"):
-                raise ValueError("海报类型不正确")
-            result = bytearray()
-            for block in response.iter_bytes():
-                result.extend(block)
-                if len(result) > limit:
-                    raise ValueError("海报超过大小限制")
-            if not result:
-                raise ValueError("海报为空")
-            return bytes(result)
+        return _stream_poster_once(h_inst, url, limit)
+    except httpx.TransportError:
+        p_url = _discover_system_http_proxy(allow_port_probe=True)
+        if p_url:
+            return _stream_poster_once(_get_proxy_client(p_url, ua=BROWSER_UA), url, limit)
+        raise ValueError("海报下载失败") from None
     finally:
-        if own:
-            http.close()
+        h_inst.close()
 
 
 def douban_cover(item):
@@ -652,16 +677,38 @@ def is_valid_douban_uid(uid: str) -> bool:
 
 def _resolve_douban_shortlink(short_url: str, http=None) -> str:
     own = http is None
+    host_in = urlsplit(short_url).hostname or ""
+    proxy_url = ""
+    if own and _classify_resolved_ip(host_in) == "fake_ip":
+        proxy_url = _discover_system_http_proxy(allow_port_probe=True)
     client_inst = http or httpx.Client(
         verify=_TLS_CTX,
         timeout=httpx.Timeout(5.0, connect=3.0),
         follow_redirects=False,
         trust_env=False,
+        proxy=proxy_url or None,
         headers={"User-Agent": BROWSER_UA},
     )
     try:
-        with client_inst.stream("GET", short_url) as resp:
-            loc = (resp.headers.get("location") or "").strip()
+        try:
+            with client_inst.stream("GET", short_url) as resp:
+                loc = (resp.headers.get("location") or "").strip()
+        except httpx.TransportError:
+            if not own or proxy_url:
+                return ""
+            fb_proxy = _discover_system_http_proxy(allow_port_probe=True)
+            if not fb_proxy:
+                return ""
+            with httpx.Client(
+                verify=_TLS_CTX,
+                timeout=httpx.Timeout(5.0, connect=3.0),
+                follow_redirects=False,
+                trust_env=False,
+                proxy=fb_proxy,
+                headers={"User-Agent": BROWSER_UA},
+            ) as fb_client:
+                with fb_client.stream("GET", short_url) as resp:
+                    loc = (resp.headers.get("location") or "").strip()
         if not loc:
             return ""
         u = urlsplit(loc)
