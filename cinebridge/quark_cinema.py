@@ -16,8 +16,9 @@ from . import quark_tags
 from .connectors import fetch_poster
 from .quark import Quark
 from .quark_collections import facets, groups
+from .quark_episode import gaps
 from .quark_scan import scan
-from .quark_titles import flag_conflicts, recognize, sort_files
+from .quark_titles import flag_conflicts, norm, quality, recognize, sort_files
 
 CATALOG_KEY = "quark_cinema_v1"
 WATCH_KEY = "quark_progress_v1"
@@ -77,6 +78,40 @@ def _topics(item):
     for f in item["files"]:
         titles[" ".join(str(v) for v in (f.get("episode"), f.get("topic"), f.get("date")) if v)] = None
     return list(titles)
+
+
+def retain_episode_imports(entries, prior, files):
+    """Keep a confirmed association for generic names like 01.mkv on later scans."""
+    by_id = {entry["id"]: entry for entry in entries}
+    scanned = {f["fid"]: f for f in files}
+    by_file = {f["fid"]: entry for entry in entries for f in entry["files"]}
+    for old in prior.values():
+        imports = [f for f in old["files"] if f.get("episodeImport")]
+        if not imports:
+            continue
+        target = by_id.get(old["id"])
+        if not target:
+            target = next(
+                (
+                    by_file[f["fid"]]
+                    for f in old["files"]
+                    if not f.get("episodeImport") and f["fid"] in by_file
+                ),
+                None,
+            )
+        if not target or target["kind"] != "series" or section(target) == "creator":
+            continue
+        for f in imports:
+            raw = scanned.get(f["fid"])
+            if not raw or raw["size"] != f["size"] or raw["name"] != f["name"]:
+                continue
+            assigned = by_file.get(f["fid"])
+            if assigned:
+                assigned["files"] = [x for x in assigned["files"] if x["fid"] != f["fid"]]
+            path = " / ".join(filter(None, [raw.get("root_name"), *map(norm, raw["path"])]))
+            target["files"].append(dict(f, folder=path or f["folder"]))
+        sort_files(target)
+    entries[:] = [e for e in entries if e["files"]]
 
 
 def carry_matches(entries, prior):
@@ -318,6 +353,7 @@ class Cinema:
             hit = e.get("match") or {}
             return {
                 **summarize(e, self.history),
+                "gaps": gaps(e["files"]) if e["kind"] == "series" and section(e) != "creator" else {},
                 "files": [{**f, "progress": self.history.get(f["fid"])} for f in e["files"]],
                 "subject": hit.get("subject", ""),
                 "wikidata": e.get("tags", {}).get("work", ""),
@@ -346,6 +382,44 @@ class Cinema:
                 item["extra"] = details
                 self._save()
             return details
+
+    def has_episode(self, job):
+        self._ensure()
+        gap = job["gap"]
+        if gap["uid"] not in self.items:
+            return False
+        return any(
+            f["season"] == gap["season"] and f["episode"] == gap["episode"]
+            for f in self._view(gap["uid"])["files"]
+        )
+
+    def add_episode(self, job, row):
+        """Publish only the verified saved video. Preserve the global scan timestamp."""
+        with self.lock:
+            self._ensure()
+            gap = job["gap"]
+            target = self.items.get(gap["uid"])
+            if not target or target["kind"] != "series" or section(target) == "creator":
+                return False
+            if self.has_episode(job):
+                return True
+            if any(row["fid"] == f["fid"] for entry in self.items.values() for f in entry["files"]):
+                return False
+            file = {k: row.get(k, 0) for k in ("fid", "name", "duration", "size", "width", "height")}
+            file.update(
+                folder=job["path"],
+                season=gap["season"],
+                episode=gap["episode"],
+                quality=quality(file),
+                episodeImport=True,
+            )
+            target["files"].append(file)
+            sort_files(target)
+            target["updated"] = max(target["updated"], row.get("updated", 0))
+            stats = self._data["stats"]
+            stats["videos"] = stats.get("videos", 0) + 1
+            self._save()
+            return True
 
     def tag_batch(self):
         with self.tag_lock:
@@ -642,6 +716,7 @@ class Cinema:
                     "message": "目录未读完，已保留原片库。请缩小范围或稍后重试",
                 }
                 raise Cancelled()
+            retain_episode_imports(entries, self.items, snapshot["files"])
             carry_matches(entries, self.items)
             self.items = {e["id"]: e for e in entries}
             self._data = {

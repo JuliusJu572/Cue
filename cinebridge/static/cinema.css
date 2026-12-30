@@ -196,3 +196,10 @@
   .cine-field :is(select,input) { padding-block:4px; }
   .cine-fields > div { padding-block:6px; }
 }
+
+.cinema-episodes .cinema-gap {
+  border: 1px dashed rgba(117,192,255,.55); color: #9fd3ff;
+  background: rgba(56,145,229,.08);
+}
+.cinema-episodes .cinema-gap:is(:hover,:focus-visible) { background: rgba(56,145,229,.22); }
+.cinema-tg-next { display: flex; justify-content: center; padding: 13px 0 8px; }

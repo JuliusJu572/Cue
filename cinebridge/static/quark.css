@@ -205,7 +205,14 @@
   .q-head .segmented.compact button { font-size: 12px; padding: 6px 7px; }
   .q-head .drawer-title { font-size: 15px; white-space: nowrap; }
   .q-head { gap: 6px; }
-  .q-tg-filter { width: 100%; }
+  .q-tg-bar { gap: 6px; }
+  .q-tg-bar .q-tools { gap: 4px 8px; }
+  .q-tg-filter { flex: 1 1 170px; min-width: 0; }
+  .q-tg-filter .select { max-width: min(43vw, 165px); font-size: 13px; }
+  .q-tg-filter label { font-size: 13px; min-height: 32px; }
+  .q-tg-filter + button { flex: none; }
+  .q-tg-bar #q-index-note { font-size: 11.5px; }
+  .q-tg-bar .q-gap-tools { column-gap: 15px; }
 }
 @media (max-width: 365px) {
   .q-head:has(.segmented) .drawer-head-left { position: absolute; clip-path: inset(50%); }
@@ -215,3 +222,48 @@
 .q-tg-manage .row-sub { font-size:12px; }
 .q-tg-manage .row-main { min-width:0; overflow-wrap:anywhere; }
 @media (max-width:500px) { .q-tg-manage { gap:7px; flex-wrap:wrap; } }
+
+/* Missing episodes reuse the drawer, with an explicit path and a separate confirmation. */
+.q-gap-head .drawer-title { flex: 1; min-width: 0; }
+.q-gap-head .drawer-back-btn, .q-gap-head small { flex: none; }
+.q-gap-head .drawer-title span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.q-gap-head small, .q-tg-rank, .q-tg-hit .drawer-sub { color: #94ceff; }
+.q-gap-head small { font-size: 13px; font-weight: 500; }
+.q-lookup { align-self: flex-start; }
+.q-lookup-note { color: var(--ink-soft); font-size: 13px; margin: 0; }
+.q-gap-tools { justify-content: flex-start; flex-wrap: wrap; gap: 5px 16px; font-size: 12.5px; }
+.q-local-policy { font-size: 11.5px; line-height: 1.35; white-space: normal; }
+.q-lookup, .q-target { font-size: 13px; }
+.q-target { display: block; margin: 6px 0; text-align: left; overflow-wrap: anywhere; }
+.q-tg-hit { margin-top: 6px; border-top: 1px solid var(--divider); }
+.q-tg-row .row-actions { flex-wrap: wrap; align-items: center; gap: 10px; }
+.q-tg-row .q-tg-link button, .q-tg-row .row-actions a { white-space: nowrap; }
+.q-shared-trail { margin: 9px 0; }
+.q-shared-trail .drawer-back-btn, .q-share-file > button { flex: none; }
+.q-shared-trail .drawer-sub { overflow-wrap: anywhere; white-space: normal; }
+.q-share-file { display: flex; align-items: center; gap: 10px; }
+.q-share-file .q-file { flex: 1; min-width: 0; }
+.q-file .row-main { min-width: 0; }
+.q-file .badge { flex: none; }
+.q-file.q-disabled { opacity: .62; cursor: default; }
+.q-review { display: flex; align-items: center; gap: 7px; padding-top: 14px; color: var(--ink-soft); font-size: 13px; }
+.q-review input { width: 18px; height: 18px; accent-color: var(--blue); flex: none; }
+@media (max-width: 500px) {
+  .q-tg-row { flex-wrap: wrap; gap: 5px 12px; }
+  .q-tg-row .row-main { flex: 1 1 100%; }
+  .q-tg-row .row-actions { width: 100%; justify-content: space-between; }
+  .q-gap-head .drawer-title { font-size: 14px; }
+  .q-gap-head .drawer-back-btn { font-size: 13px; }
+  .q-select .sheet-filter-top { flex-wrap: wrap; gap: 8px; }
+  .q-select .q-line { flex-wrap: wrap; }
+  .q-select .q-dest .q-line { flex-wrap: nowrap; }
+  .q-share-file .q-type { display: none; }
+  .q-file .badge { font-size: 11px; }
+}
+
+.q-absent { gap: 12px; font-size: 13px; color: var(--ink-soft); }
+
+@media (min-width: 501px) {
+  .q-tg-row .row-actions { flex-direction: column; align-items: flex-end; min-width: 70px; max-width: 128px; }
+  .q-tg-row .row-actions .q-tg-link { justify-content: flex-end; }
+}

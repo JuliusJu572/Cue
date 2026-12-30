@@ -193,3 +193,154 @@ test("automatic fallback on decode error and late replies after closing",async()
   assert.equal(other.video.src,undefined);
   assert.equal(other.video.paused,true);
 });
+
+require("../cinebridge/static/quark-discovery.js");
+
+test("public Telegram links select one exact post, a channel or an older archive",()=>{
+  const parse=cueDiscovery.telegram;
+  assert.deepEqual(parse("https://t.me/Example_Channel/100?single"),{post:{name:"Example_Channel",post:100}});
+  assert.deepEqual(parse("t.me/s/Example_Channel/100"),{post:{name:"Example_Channel",post:100}});
+  assert.deepEqual(parse("https://telegram.me/s/Example_Channel?before=10&q=Star%20Trek"),{
+    address:"https://t.me/s/Example_Channel?before=10",source:"Example_Channel",before:10,query:"Star Trek",
+  });
+  assert.deepEqual(parse("@Example_Channel"),{address:"@Example_Channel",source:"Example_Channel"});
+  for (const text of ["t.me/+private","https://t.me/c/123/43","t.me/name/0","https://t.me/Example/7/2",
+                      "https://t.me/joinchat/secret","t.me/s/Example?before=-1","t.me/s/Example?q=x&before=0"]) {
+    assert.ok(parse(text)?.invalid,text);
+  }
+  for (const text of ["film","t.me.bad.site/Example_Channel","https://example.net/foo","a@b.org"]) {
+    assert.equal(parse(text),null,text);
+  }
+});
+
+test("missing episodes are separate and sorted without changing the original playlist",()=>{
+  const files=[{episode:4},{episode:2},{episode:0}];
+  const view=cueDiscovery.episodeList(files,[1,3]);
+  assert.deepEqual(view.map(x=>x.episode),[1,2,3,4,0]);
+  assert.equal(view[0].missing,true);
+  assert.equal(view[2].missing,true);
+  assert.deepEqual(files.map(x=>x.episode),[4,2,0]);
+  const show={id:"a".repeat(32),original:"Demo",title:"示例"};
+  const gap=cueDiscovery.gap(show,3,7);
+  assert.equal(gap.code,"S03E07");
+  assert.deepEqual(gap.spec,{uid:show.id,season:3,episode:7});
+});
+
+test("follow just one season or wrapper; never assume a multi-page share is complete",()=>{
+  const dir=match=>({kind:"folder",match});
+  const file=match=>({kind:"video",match});
+  const page = (...items)=>({items,trail:[],page:1,has_more:false});
+  const f=dir("season");
+  assert.equal(cueDiscovery.nextFolder(page(dir("other-season"),f)),f);
+  const wrapper=dir("browse");
+  assert.equal(cueDiscovery.nextFolder(page(wrapper)),wrapper);
+  for (const p of [page(dir("other-season")),page(f,dir("season")),page(wrapper,dir("browse")),
+                   page(f,file("exact")),{...page(f),has_more:true},{...page(f),page:2},{...page(f),trail:Array(6)}]) {
+    assert.equal(cueDiscovery.nextFolder(p),null);
+  }
+  assert.equal(cueDiscovery.episodeStatus(page(file("different"))),"absent");
+  assert.equal(cueDiscovery.episodeStatus({...page(file("different")),has_more:true}),"");
+  assert.equal(cueDiscovery.episodeStatus(page(file("unknown"))),"");
+  assert.equal(cueDiscovery.episodeStatus(page(f)),"");
+  assert.equal(cueDiscovery.episodeStatus(page(file("exact"))),"found");
+  assert.deepEqual(cueDiscovery.rankedFiles([file("different"),file("unknown"),file("number"),file("exact")])
+    .map(f=>f.match),["exact","number","unknown","different"]);
+});
+
+function drawerFixture({files=[],failFiles=false}={}) {
+  const listeners={}, requests=[], body={scrollTop:0}, window={};
+  const document={querySelector:()=>null};
+  const context=vm.createContext({window, document, AbortController, URL, setTimeout, clearTimeout});
+  for(const src of ["quark-discovery","quark-channel","quark"]) {
+    const source=fs.readFileSync(path.join(__dirname,"../cinebridge/static",src+".js"),"utf8");
+    vm.runInContext(source,context);
+  }
+  const root={
+    innerHTML:"",
+    querySelector:s=>s===".drawer-body"?body:null,
+    addEventListener:(k,action)=>{listeners[k]=action;},
+  };
+  const result={source:"Example_Channel",post:111,title:"示例剧",day:"2023-01-02",shares:[{label:"第一季",ref:"a".repeat(32)}]};
+  const api=async(path,opts)=>{
+    const key=path.replace("/api/quark/","");
+    requests.push({key, input:opts.body&&JSON.parse(JSON.stringify(opts.body))});
+    switch(key) {
+      case "status": return {connected:true,account:"demo",pending:false,home:{folder:"0"}};
+      case "files": if(failFiles)throw Error("offline");return {items:files,page:1,has_more:false};
+      case "channel/sync": return {started:true};
+      case "channel/search": return {sources:[{name:"Example_Channel",count:1}],items:[result],page:1,total:1,quark_total:1};
+      case "channel/post": return result;
+      case "library/destination":return {paths:[[{name:"剧",folder:"shows"},{name:"示例剧",folder:"serie"},{name:"第一季",folder:"local1"}]],automatic:true,ticket:"dest"};
+      case "share/preview":return {items:[{kind:"folder",match:"season",fid:"remote1",name:"S01"}],trail:[],page:1,id:"start"};
+      case "share/browse":return {items:[
+        {kind:"video",name:"S01E01.mp4",fid:"clip",match:"exact"},
+        {kind:"video",name:"S01E02.mp4",fid:"other",match:"different"},
+      ],trail:[{name:"S01",folder:"remote1"}],id:"leaf",page:1};
+      case "share/save":return {status:"completed",fill:{id:"job",gap:{uid:"a".repeat(32),season:1,episode:1}}};
+      default: throw Error(key);
+    }
+  };
+  let updates=0;
+  const drawer=window.createQuarkLibrary({
+    root,api,esc:String,formatBytes:()=>"100 MB",showToast:()=>{},active:()=>true,
+    mount:html=>{root.innerHTML=html;},episodeReady:()=>{updates++;},close:()=>{},
+  });
+  const click=(q,fields={})=>listeners.click({target:{closest:()=>({dataset:{q,...fields}})}});
+  return {drawer,root,requests,updates:()=>updates,click,flush:()=>new Promise(resolve=>setImmediate(resolve))};
+}
+
+test("combined search goes to local channels on a miss or network error; a drive hit stays local",async()=>{
+  for(const options of [{},{failFiles:true},{files:[{name:"示例剧",kind:"folder",fid:"entry"}]}]) {
+    const {drawer,root,requests,flush}=drawerFixture(options);
+    drawer.open({query:"示例剧",fallback:true});
+    await flush();
+    assert.deepEqual(requests.map(x=>x.key),options.files?["status","files"]:["status","files","channel/sync","channel/search"]);
+    if(!options.files) {
+      const terms=requests.at(-1).input;
+      assert.equal(terms.query,"示例剧");
+      assert.equal(terms.online,false);
+      assert.equal(terms.only,false);
+      assert.match(root.innerHTML,options.failFiles?/暂时无法查询/:/夸克中没有找到/);
+    } else assert.match(root.innerHTML,/在 Telegram 频道查找/);
+    drawer.stop();
+  }
+});
+
+test("a pasted permalink bypasses both the public magnet provider and keyword search",async()=>{
+  const {drawer,requests,root,flush}=drawerFixture();
+  drawer.open({channel:true,telegram:cueDiscovery.telegram("https://t.me/Example_Channel/111")});
+  await flush();
+  assert.deepEqual(requests.map(x=>x.key),["status","channel/post"]);
+  assert.deepEqual(requests.at(-1).input,{name:"Example_Channel",post:111});
+  assert.match(root.innerHTML,/Telegram 公开消息/);
+  assert.match(root.innerHTML,/示例剧/);
+  drawer.stop();
+});
+
+test("preview opens the season and never writes until the final confirmation",async()=>{
+  const {drawer,root,requests,click,flush,updates}=drawerFixture();
+  const gap=cueDiscovery.gap({id:"a".repeat(32),title:"示例剧"},1,1);
+  drawer.open({channel:true,query:gap.title,gap});
+  await flush();
+  assert.deepEqual(requests.find(x=>x.key==="channel/search").input.gap,gap.spec);
+  click("tg-preview",{index:"0",share:"0"});
+  await flush();
+  assert.match(root.innerHTML,/全部文件 \/ 剧 \/ 示例剧 \/ 第一季/);
+  assert.match(root.innerHTML,/选择 S01E01.mp4"\s+checked/);
+  assert.match(root.innerHTML,/选择 S01E02.mp4"\s+disabled/);
+  assert.doesNotMatch(root.innerHTML,/全选本页/);
+  click("confirm");
+  assert.match(root.innerHTML,/确认补齐 示例剧 · S01E01/);
+  assert.doesNotMatch(root.innerHTML,/S01E02.mp4/);
+  assert.equal(requests.filter(x=>x.key==="share/save").length,0);
+  click("cancel");
+  assert.equal(requests.filter(x=>x.key==="share/save").length,0);
+  click("confirm"); click("save"); click("save");
+  await flush();
+  const saves=requests.filter(x=>x.key==="share/save");
+  assert.equal(saves.length,1);
+  assert.deepEqual(saves[0].input,{id:"leaf",folder:"local1",fids:["clip"],season_ticket:"dest",manual_path:"",reviewed:false});
+  assert.equal(updates(),1);
+  assert.match(root.innerHTML,/影视库已更新/);
+  drawer.stop();
+});

@@ -228,3 +228,194 @@ def test_cross_channel_search_opt_in_and_privacy(pair, monkeypatch):
     c.app.state.quark.reset()
     assert ch.search(feed.Search())["candidates"] == []
     assert ch.search(feed.Search())["sources"] == []
+
+
+def test_finds_all_providers_and_selects_the_right_share_in_a_digest(pair, monkeypatch):
+    client, drive = pair
+    login(client, drive)
+    # Fictional shares and public text only. The first post has no Quark URL.
+    html = message(5, '奧本海默 (2023) <a href="https://www.alipan.com/s/example">网盘</a>')
+    html += message(
+        6,
+        '电影👇<br>另一部电影<br><a href="https://pan.quark.cn/s/other123">夸克</a><br>'
+        '奥 本 海 默<br>4K 双语<br><a href="https://pan.baidu.com/s/sample">百度</a><br>'
+        f'<a href="{SHARE}">夸克</a><br>第三部电影<br>https://pan.quark.cn/s/third123',
+    )
+    html += message(9, "另一部电影<br>《奥本海默》主演的新片")
+    monkeypatch.setattr(feed, "fetch", lambda name, *args, **kwargs: feed.parse_page(html, name))
+    channels = client.app.state.quark.channel
+    channels.start("@" + NAME)
+    done(channels.slots[0])
+    body = {"query": "奥本海默"}
+    result = client.post(ROOT + "search", json=body).json()
+    assert result["total"] == 3 and result["quark_total"] == 1
+    digest, ali, other = result["items"]
+    assert digest["post"] == 6 and digest["providers"] == ["百度网盘"]
+    assert ali["post"] == 5 and ali["providers"] == ["阿里云盘"] and not ali["shares"]
+    assert other["post"] == 9
+    assert len(digest["shares"]) == 3
+    found = digest["shares"][0]
+    assert found["matched"] and "4K" in found["label"]
+    assert channels.resolve(found["ref"])[1] == "Ab12"
+    assert "pan.quark.cn" not in str(result) and "Ab12" not in str(result)
+    strict = client.post(ROOT + "search", json=body | {"only": True}).json()
+    assert strict["total"] == 1 and strict["hidden"] == 2
+    older = client.post(ROOT + "search", json=body | {"source": NAME.lower(), "before": 6}).json()
+    assert [v["post"] for v in older["items"]] == [5]
+
+
+def test_direct_permalink_is_exact_anonymous_and_does_not_subscribe(pair, monkeypatch):
+    c, p = pair
+    path = ROOT + "post"
+    body = {"name": NAME, "post": 83}
+    assert not c.post(path, json=body).is_success
+    login(c, p)
+    calls = []
+
+    def read(name, before=0, **kw):
+        calls.append((name, before))
+        return page([82, 83], name)
+
+    monkeypatch.setattr(feed, "fetch", read)
+    for bad in [
+        dict(name="evil.site"),
+        dict(name="private/path"),
+        dict(post=-1),
+        dict(post=0),
+        dict(post=1.02),
+    ]:
+        assert not c.post(path, json=body | bad).is_success
+    assert calls == []
+    row = c.post(path, json=body).json()
+    assert calls == [(NAME, 84)] and row["post"] == 83
+    assert "https://" not in str(row)
+    assert not c.post(ROOT + "search", json={}).json()["sources"]
+    channels = c.app.state.quark.channel
+    ref = row["shares"][0]["ref"]
+    assert channels.resolve(ref)[1] == "Ab12"
+    assert not c.post(path, json=body | {"post": 84}).is_success
+    c.app.state.quark.reset()
+    with pytest.raises(ValueError):
+        channels.resolve(ref)
+
+
+def test_existing_post_reparsed_on_online_refresh_without_query_logging(pair, monkeypatch):
+    c, drive = pair
+    login(c, drive)
+    channels = c.app.state.quark.channel
+
+    def read(name, before=0, query="", **kwargs):
+        label = "新版描述" if query else "旧版描述"
+        return feed.parse_page(message(7, f"示例剧 {label}<br>{SHARE}", name), name)
+
+    monkeypatch.setattr(feed, "fetch", read)
+    channels.start("@" + NAME)
+    done(channels.slots[0])
+    query = feed.Search(query="示例剧")
+    first = channels.search(query)["items"][0]
+    ref = first["shares"][0]["ref"]
+    assert "旧版" in first["title"]
+    online = channels.search(feed.Search(query="示例剧", online=True))["items"][0]
+    assert online["shares"][0]["ref"] == ref and "新版" in online["title"]
+    again = feed.Channels(c.app.state.store)
+    assert "新版" in again.search(query)["items"][0]["title"]
+    assert not again.slots[0].remote
+    original_fetches = len(drive.calls)
+    assert again.public_post(NAME.lower(), 7)["post"] == 7
+    assert len(drive.calls) == original_fetches
+
+
+def test_preview_feedback_is_temporary_and_ref_specific(pair, monkeypatch):
+    c, p = pair
+    login(c, p)
+    channels = c.app.state.quark.channel
+    monkeypatch.setattr(feed, "fetch", lambda name, *args, **kw: page([1, 2], name))
+    channels.start("@" + NAME)
+    done(channels.slots[0])
+    query = feed.Search(query="合成纪录短片")
+    rows = channels.search(query)["items"]
+    first, second = (i["shares"][0]["ref"] for i in rows)
+    assert rows[0]["post"] == 2
+    channels.note_preview(first, False)
+    channels.note_preview(second, True)
+    rows = channels.search(query)["items"]
+    assert [i["post"] for i in rows] == [1, 2]
+    assert [i["shares"][0]["preview"] for i in rows] == [True, False]
+    channels.clear()
+    assert not channels._previews()
+
+
+def test_regular_search_never_automatically_sends_keywords_out(pair, monkeypatch):
+    c, p = pair
+    login(c, p)
+    channels = c.app.state.quark.channel
+    entries = message(9, "恶G之家 第一季<br>" + SHARE)
+    entries += message(10, "恶搞之家 第三季")
+    entries += message(11, "另一部喜剧 6季全<br>描述：这是《恶搞之家》主演的新剧。<br>" + SHARE)
+    entries += message(12, "恶搞之家 特别集<br>" + SHARE)
+    entries += message(13, "《另一部》新剧，恶搞之家导演参与。")
+    entries += message(14, "Family Guy S01E01<br>" + SHARE)
+    monkeypatch.setattr(feed, "fetch", lambda name, *args, **kw: feed.parse_page(entries, name))
+    channels.start("@" + NAME)
+    done(channels.slots[0])
+    monkeypatch.setattr(feed, "fetch", lambda *args, **kw: pytest.fail("unexpected remote keyword"))
+    assert channels.search(feed.Search(query="恶搞之家"))["total"] == 5
+    gap = feed.Gap(uid="a" * 32, season=1, episode=1)
+    query = feed.Search(query="恶搞之家", gap=gap)
+    short = channels.search(query, aliases=["Family Guy"])
+    assert short["related"] == 3 and short["other_episodes"] == 1
+    assert [row["post"] for row in short["items"]] == [14, 9]
+    query.related = True
+    broad = channels.search(query)
+    assert len(broad["items"]) == 4 and broad["items"][0]["post"] == 9
+    assert {r["hint"] for r in broad["items"][1:]} == {"仅正文提及", "特别篇"}
+    for hidden in ("t.me/Example_Channel/9", "telegram.me/Test", "https://example.org/?password=abc"):
+        with pytest.raises(ValueError):
+            channels.search(feed.Search(query=hidden, online=True))
+
+
+def test_online_older_history_is_searchable_offline_and_preserves_cursor(pair, monkeypatch):
+    c, p = pair
+    login(c, p)
+    ch = c.app.state.quark.channel
+    calls = []
+
+    def fetch(name, before=0, query="", **kw):
+        calls.append(query)
+        if query:
+            return page([3, 13], name)
+        return page([10], name)
+
+    monkeypatch.setattr(feed, "fetch", fetch)
+    ch.start("@" + NAME)
+    done(ch.slots[0])
+    slot = ch.slots[0]
+    state = {k: slot.data.get(k) for k in ("cursor", "gap", "cutoff")}
+    assert ch.search(feed.Search(query="第3期", online=True))["total"] == 1
+    assert ch.search(feed.Search(query="第3期"))["total"] == 1
+    assert [row["post"] for row in ch.search(feed.Search())["items"]] == [10, 3]
+    assert {k: slot.data.get(k) for k in state} == state
+    assert "第3期" not in str(slot.data)
+    again = feed.Channels(c.app.state.store)
+    assert again.search(feed.Search(query="第3期"))["total"] == 1
+    assert calls == ["", "第3期"]
+
+
+def test_digest_matches_correct_season_even_if_a_different_season_comes_first(pair, monkeypatch):
+    c, drive = pair
+    login(c, drive)
+    ch = c.app.state.quark.channel
+    html = message(
+        15,
+        "美剧更新<br>云海日记 第五季<br>https://pan.quark.cn/s/wrong123<br>"
+        "云海日记 第二季<br>https://pan.quark.cn/s/right123<br>"
+        "云海日记 S02E01<br>https://pan.quark.cn/s/exact123",
+    )
+    monkeypatch.setattr(feed, "fetch", lambda name, before=0, **kw: feed.parse_page(html, name, before))
+    ch.start("@" + NAME)
+    done(ch.slots[0])
+    info = ch.search(feed.Search(query="云海日记", gap=feed.Gap(uid="1" * 32, season=2, episode=1)))
+    assert info["total"] == 1 and info["items"][0]["hint"] == "季集号匹配"
+    shares = info["items"][0]["shares"]
+    assert [s["matched"] for s in shares] == [True, True, False]
+    assert "exact123" in ch.resolve(shares[0]["ref"])[0]

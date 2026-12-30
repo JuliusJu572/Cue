@@ -1,10 +1,18 @@
 "use strict";
 
 // Results stay in this drawer. The public film gateway never sees a channel search.
-window.createQuarkChannel = function ({query = "", address = "", root, post, remove, run, draw, esc, button, current, preview}) {
+window.createQuarkChannel = function ({query = "", address = "", telegram = null, gap = null, fallback = "", root, post, remove, run, draw, esc, button, current, preview}) {
   const get = selector => root.querySelector(selector);
-  const terms = {query, page:1, source:"", only:true, anchor:false, online:false};
+  const terms = {query, page:1, source:telegram?.source || "", only:false, anchor:false, online:false};
+  if (gap) terms.gap = gap.spec;
+  if (telegram?.before) terms.before=telegram.before;
+  let direct = telegram?.post;
+  let initial = telegram?.source ? telegram : null;
   let data, managing = Boolean(address), deleting = "", opened = false, timer, scroll = 0, revision = 0;
+  const checked = new Map();
+  function noteEpisode(ref,status) {
+    if (ref && status && checked.get(ref)!=="found") checked.set(ref,status);
+  }
   const source = () => data?.sources.find(x => x.name && x.name === terms.source);
   const count = () => data?.sources.reduce((n, x) => n + x.count, 0) || 0;
   const sources = () => data?.sources.filter(x => x.name) || [];
@@ -17,7 +25,7 @@ window.createQuarkChannel = function ({query = "", address = "", root, post, rem
   }
 
   function poll() {
-    if (!running() || terms.online || !current()) return;
+    if (direct || !running() || terms.online || !current()) return;
     const id = revision;
     timer = setTimeout(async () => {
       if (id !== revision || !current()) return;
@@ -27,9 +35,10 @@ window.createQuarkChannel = function ({query = "", address = "", root, post, rem
         const first = !sources().length || !data.total;
         const editing = root.contains(document.activeElement) &&
           document.activeElement.matches("input,select,textarea");
-        if (editing || deleting || (!first && get(".drawer-body")?.scrollTop > 15)) {
+        if (editing || deleting || (!first && (terms.query || get(".drawer-body")?.scrollTop > 15))) {
           const span = get("#q-index-note");
-          if (span) span.textContent = "有新消息可用，点搜索刷新";
+          if (span && next.total!==data.total) span.textContent = `索引已更新 · ${next.total} 条，点搜索刷新`;
+          else if (span && !next.sources.some(x=>x.running)) span.textContent = `本机索引 · ${data.total} 条 · ${data.quark_total} 条含夸克`;
           if (next.sources.some(x => x.running)) poll();
           return;
         }
@@ -46,14 +55,21 @@ window.createQuarkChannel = function ({query = "", address = "", root, post, rem
     terms.page = page;
     if (!terms.query) terms.online = false;
     const id = revision;
-    run(terms.online ? "正在搜索 Telegram 公开历史…" : "正在读取频道…", async () => {
+    run(direct ? "正在定位 Telegram 原帖…" : terms.online ? "正在搜索 Telegram 公开历史…" : "正在搜索频道…", async () => {
+      if (direct) {
+        data=null;
+        const item = await post("channel/post",direct);
+        return {sources:[],items:[item],total:1,errors:[],candidates:[],page:1};
+      }
       if (drop) await remove(drop);
       if (candidate) await post("channel/candidates",{address:candidate,remove:forget});
       if (pause) await post("channel/"+encodeURIComponent(pause)+"/pause");
       if (resume) await post("channel/sync",{source:resume});
+      if (id !== revision) return;
       if (add || sync || !opened) {
         await post("channel/sync", {address:add, automatic:!sync && !add, source:terms.source});
       }
+      if (id !== revision) return;
       opened = true;
       return post("channel/search", terms);
     }, result => {
@@ -63,6 +79,12 @@ window.createQuarkChannel = function ({query = "", address = "", root, post, rem
         managing = Boolean(candidate || drop);
       }
       data = result;
+      if (initial) {
+        const exact = sources().find(s=>s.name.toLowerCase()===initial.source.toLowerCase());
+        if (exact) terms.source = exact.name;
+        else { address=initial.address; managing=true; terms.source=""; delete terms.before; }
+        initial = null;
+      }
       draw();
       if (restore) get(".drawer-body").scrollTop = scroll;
       poll();
@@ -100,7 +122,7 @@ window.createQuarkChannel = function ({query = "", address = "", root, post, rem
         <button class="primary btn-sm" type="submit">添加频道</button>
       </form>
       <div class="sheet-filter-top">${button("tg-mark","先存为候选","text-link")}
-        <span class="drawer-sub">已添加 ${sources().length} / 8 个</span></div>
+        <span class="drawer-sub">已添加 ${sources().length} / ${data?.capacity || 12} 个</span></div>
       ${running() ? '<span class="drawer-sub" id="q-index-note">正在读取公开消息…</span>' : ""}
       <ul class="row-list">${rows}</ul>
       ${suggestions ? `<div><strong>候选频道</strong>
@@ -111,34 +133,48 @@ window.createQuarkChannel = function ({query = "", address = "", root, post, rem
   function row(item, index) {
     const shares = item.shares;
     const many = shares.length > 1;
-    const buttons = shares.map((s, i) => `<div class="q-tg-link">
-      ${many ? `<span dir="auto" class="drawer-sub">${i+1} · ${esc(s.label)}</span>` : ""}
+    const matched = shares.filter(s=>s.matched).length;
+    const external = item.providers?.length ? item.providers.join(" · ") : "无夸克直链";
+    const buttons = shares.map((s, i) => `<div class="q-tg-link${s.matched?" q-tg-hit":""}">
+      ${many ? `<span dir="auto" class="drawer-sub">${s.matched?"匹配":i+1} · ${esc(s.label)}</span>` : ""}
+      ${checked.get(s.ref)==="found" ? `<span class="badge ok">含 ${esc(gap.code)}</span>` :
+        checked.get(s.ref)==="absent" ? '<span class="drawer-sub">所查目录缺此集</span>' :
+        s.preview===true ? '<span class="badge ok">已预览</span>' : s.preview===false ? '<span class="drawer-sub">上次预览失败</span>' : ""}
       ${s.imported ? '<span class="badge ok">曾转存</span>' : ""}
       ${button("tg-preview", "预览转存", many ? "text-link" : "primary btn-sm", `data-index="${index}" data-share="${i}"`)}
-    </div>`).join("");
+    </div>`);
     return `<li class="row-item q-tg-row">
       <div class="row-main">
         <div dir="auto" class="row-title">${esc(item.title)}</div>
         <div class="row-sub"><span>@${esc(item.source)}</span><span class="num">${esc(item.day)}</span>
-          ${!shares.length ? '<span>无夸克直链</span>' : ""}</div>
+          ${item.hint ? `<span class="q-tg-rank">${esc(item.hint)}</span>` : ""}
+          ${!shares.length ? `<span>${esc(external)} · 仅原帖</span>` : ""}</div>
         ${item.excerpt ? `<div class="help q-excerpt" dir="auto">${esc(item.excerpt)}</div>` : ""}
-        ${many ? `<details><summary class="text-link">${shares.length} 个夸克分享</summary>${buttons}</details>` : ""}
+        ${many && matched ? buttons.slice(0,matched).join("") : ""}
+        ${many && shares.length>matched ? `<details><summary class="text-link">${matched?"同帖其他":""}${shares.length-matched} 个夸克分享</summary>${buttons.slice(matched).join("")}</details>` : ""}
       </div>
-      <div class="row-actions">${many ? "" : buttons}${link(item)}</div>
+      <div class="row-actions">${many ? "" : buttons.join("")}${link(item)}</div>
     </li>`;
   }
 
   function html() {
     const errors = [...(data?.errors || []), ...(data?.sources || []).map(s => s.error)].filter(Boolean);
     const error = errors.length ? `<div role="alert" class="help error">${esc([...new Set(errors)].join(" · "))}</div>` : "";
-    if (!data || !sources().length || managing) return error + manageHtml();
+    if (direct) return `<div class="sheet-filter-top q-tg-return">
+      ${button("tg-list","‹ 频道搜索","drawer-back-btn")}<span class="drawer-sub">Telegram 公开消息</span></div>
+      ${data?.items?.[0] ? `<ul class="row-list">${row(data.items[0],0)}</ul>` : '<p class="empty-row">无法定位此条公开消息</p>'}`;
+    if (!data || !sources().length || managing) {
+      const prompt = fallback && !sources().length ? '<p class="help">夸克中未找到匹配项。请先添加一个公开频道，或在主页粘贴具体帖子链接。</p>' : "";
+      return error + prompt + (gap ? button("gap-link","粘贴夸克分享","text-link") : "") + manageHtml();
+    }
     const options = sources().map(s => `<option value="${esc(s.name)}" ${s.name === terms.source ? "selected" : ""}>@${esc(s.name)}</option>`).join("");
     const note = terms.online ? "含在线历史" : running() ? "索引更新中" : "本机索引";
     const rows = data.items.map(row).join("");
-    return `<div class="sheet-filter-bar">
+    return `<div class="sheet-filter-bar q-tg-bar">
+      ${fallback ? `<p class="q-lookup-note">${esc(fallback)}</p>` : ""}
       <form class="q-line" id="q-tg-search">
         <input id="q-query" class="input sheet-search-input" type="search" maxlength="100" autocomplete="off"
-          aria-label="搜索频道消息" placeholder="片名、UP 主、单期标题" value="${esc(terms.query)}">
+          aria-label="搜索频道消息" placeholder="片名、UP 主或 Telegram 链接" value="${esc(terms.query)}">
         <button class="primary btn-sm" type="submit">搜索</button>
         ${button("tg-refresh","更新","ghost btn-sm")}
       </form>
@@ -152,12 +188,20 @@ window.createQuarkChannel = function ({query = "", address = "", root, post, rem
         ${button("tg-manage", "管理频道", "text-link")}
       </div>
       <div class="sheet-filter-top q-tools">
-        <span class="drawer-sub num" id="q-index-note">${note} · ${terms.query ? `匹配 ${data.total} 条` : `${data.total} / ${source()?.count || count()} 条`}</span>
+        <span class="drawer-sub num" id="q-index-note">${note} · ${terms.query ? `${data.total} 条 · ${data.quark_total??0} 条含夸克` : `${data.total} / ${source()?.count || count()} 条`}</span>
         ${terms.query && !terms.online ? button("tg-online", "在线搜历史 ↗", "text-link", 'title="仅将当前关键词发给 Telegram"') : ""}
       </div>
-      ${terms.query && !terms.online ? '<span class="drawer-sub">仅点「在线搜历史」时，将关键词发送给 Telegram。</span>' : ""}
+      ${gap ? `<div class="q-line q-gap-tools">
+        ${terms.query!==gap.title ? button("tg-episode","按剧名找","text-link") : ""}
+        ${gap.original && gap.original!==gap.title && gap.original!==terms.query ? button("tg-original","搜原名","text-link") : ""}
+        ${button("gap-link","粘贴夸克分享","text-link")}
+        ${data.related || terms.related ? button("tg-related",terms.related ? "隐藏相关消息" : `相关消息（${data.related}）`,
+          "text-link", 'title="仅在正文提及剧名或特别篇"') : ""}</div>` : ""}
+      ${terms.before ? button("tg-all-dates","清除原帖时间范围 ×","text-link") : ""}
+      ${data.hidden ? button("tg-show-all",`显示其余 ${data.hidden} 条非夸克消息`,"text-link") : ""}
+      ${terms.query && !terms.online ? '<span class="drawer-sub q-local-policy">仅在线搜索会将关键词发给 Telegram。</span>' : ""}
     </div>${error}
-    ${rows ? `<ul class="row-list">${rows}</ul>` : '<div class="empty-row">没有匹配的消息，试试简称、取消筛选或在线搜历史。</div>'}
+    ${rows ? `<ul class="row-list">${rows}</ul>` : `<div class="empty-row">${data.other_episodes || data.related ? `暂未找到 ${esc(gap?.code || "这一集")}，可尝试搜原名或在线搜历史。` : "没有匹配的消息，试试其他片名或在线搜历史。"}</div>`}
     ${data.has_more || data.page > 1 ? `<div class="q-pages">
       ${button("tg-prev","上一页","ghost btn-sm",data.page === 1 ? "disabled" : "")}
       <span class="help">第 ${data.page} 页</span>${button("tg-next","下一页","ghost btn-sm",data.has_more ? "" : "disabled")}</div>` : ""}
@@ -168,16 +212,46 @@ window.createQuarkChannel = function ({query = "", address = "", root, post, rem
     if (form === "q-tg-add") {
       address = get("#q-tg-address").value.trim();
       if (!address) return;
-      Object.assign(terms,{source:"", anchor:false, online:false});
+      const parsed=cueDiscovery.telegram(address);
+      terms.before=parsed?.before || 0;
+      Object.assign(terms,{source:parsed?.source || "",anchor:false, online:false});
       load({add:address});
     } else if (form === "q-tg-search") {
-      terms.query = get("#q-query").value.trim();
+      fallback="";
+      const value=get("#q-query").value.trim();
+      const parsed=cueDiscovery.telegram(value);
+      terms.related=false;
+      if (parsed?.invalid) {
+        const input=get("#q-query");
+        input.setCustomValidity("请输入公开频道或消息链接");
+        input.addEventListener("input",()=>input.setCustomValidity(""),{once:true});
+        input.reportValidity();
+        return;
+      }
+      if (parsed?.post) { direct=parsed.post; load(); return; }
+      if (parsed?.source) {
+        terms.anchor = false;
+        initial=parsed;
+        terms.source=parsed.source;
+        terms.before=parsed.before || 0;
+      }
+      terms.query = parsed?.source ? parsed.query || "" : value;
       terms.online = false;
       load();
     }
   }
 
   function handle(action, index, number) {
+    if (action==="tg-list") { direct=null; data=null; terms.online=false; return load(); }
+    if (action==="tg-related") { terms.related=!terms.related; return load(); }
+    if (action==="tg-all-dates") { delete terms.before; terms.online=false; return load(); }
+    if (action==="tg-show-all") { terms.only=false; terms.online=false; return load(); }
+    if (gap && ["tg-episode","tg-original"].includes(action)) {
+      terms.related=false;
+      terms.query=(action==="tg-original"?gap.original:gap.title).slice(0,100);
+      terms.online=false;
+      return load();
+    }
     if (["tg-use","tg-forget","tg-mark","tg-pause","tg-resume"].includes(action)) {
       terms.online = false;
       if (action==="tg-pause") return load({pause:sources()[index].name});
@@ -192,24 +266,28 @@ window.createQuarkChannel = function ({query = "", address = "", root, post, rem
       const c = candidates()[index];
       if (!c) return;
       if (action==="tg-forget") return load({candidate:"@"+c.name,forget:true});
-      Object.assign(terms,{source:"", anchor:false,query:""});
+      Object.assign(terms,{source:c.name, anchor:false,before:c.anchor||0,query:gap ? gap.title.slice(0,100) : ""});
       return load({add:`https://t.me/s/${c.name}`+(c.anchor?"?before="+c.anchor:"")});
     }
     if (action === "tg-preview") {
       const item = data.items[index];
       stop();
       scroll = get(".drawer-body").scrollTop;
-      preview({ref:item.shares[number].ref, title:item.title, source:item.source, url:permalink(item)});
+      const share = item.shares[number];
+      preview({ref:share.ref,title:item.shares.length>1 ? share.label : item.title,
+        related:["仅正文提及","特别篇"].includes(item.hint),source:item.source,url:permalink(item)});
       return;
     }
     if (action === "tg-next" || action === "tg-prev") return load({page:terms.page + (action === "tg-next" ? 1 : -1)});
     if (action === "tg-online") {
       terms.query = get("#q-query").value.trim();
+      if (cueDiscovery.telegram(terms.query)) return submit("q-tg-search");
       if (terms.query) { terms.online = true; load(); }
       return;
     }
     if (action === "tg-refresh") { terms.online = false; return load({sync:true}); }
     if (action === "tg-filter") {
+      if (terms.source!==get("#q-tg-source").value) delete terms.before;
       terms.source = get("#q-tg-source").value;
       terms.anchor = Boolean(get("#q-tg-anchor")?.checked && source()?.anchor);
       terms.only = get("#q-tg-only").checked;
@@ -218,7 +296,7 @@ window.createQuarkChannel = function ({query = "", address = "", root, post, rem
       return load();
     }
     if (action === "tg-drop" && deleting && deleting === sources()[index]?.name) {
-      Object.assign(terms,{source:"",anchor:false,online:false});
+      Object.assign(terms,{source:"",anchor:false,online:false,before:0});
       return load({drop:deleting});
     }
     deleting = action === "tg-remove" ? sources()[index].name : "";
@@ -230,8 +308,13 @@ window.createQuarkChannel = function ({query = "", address = "", root, post, rem
     draw();
   }
   function back() {
+    if (direct && opened) { direct=null; load(); return true; }
     if (managing && sources().length) { managing = false; deleting = ""; draw(); return true; }
     return false;
   }
-  return {load, stop, html, submit, handle, back, restore:() => load({page:terms.page, restore:true})};
+  function fallbackTo(query,message) {
+    terms.query=query; terms.online=false; fallback=message; direct=null;
+    return load();
+  }
+  return {load, stop, html, submit, handle, back, fallbackTo, noteEpisode, restore:() => load({page:terms.page, restore:true})};
 };

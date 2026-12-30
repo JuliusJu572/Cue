@@ -320,12 +320,17 @@ class Quark:
             error="分享已失效或提取码不正确，请检查后重试",
         )
         stoken = _value(_object(token_data.get("data")).get("stoken"))
+        return self.share_page({"pwd_id": pwd_id, "stoken": stoken}, "0", page)
+
+    def share_page(self, share, parent, page):
+        """Browse an already verified share. The caller restricts parents to listed folders."""
+        pwd_id, stoken = share["pwd_id"], share["stoken"]
         result = self._drive(
             "/share/sharepage/detail",
             {
                 "pwd_id": pwd_id,
                 "stoken": stoken,
-                "pdir_fid": "0",
+                "pdir_fid": parent,
                 "force": 0,
                 "_page": page,
                 "_size": PAGE_SIZE,
@@ -339,6 +344,7 @@ class Quark:
         private = {
             "pwd_id": pwd_id,
             "stoken": stoken,
+            "parent": parent,
             "tokens": {str(r["fid"]): r.get("share_fid_token") for r in result["data"]["list"]},
         }
         return listing, private
@@ -354,7 +360,7 @@ class Quark:
                 body={
                     "pwd_id": private["pwd_id"],
                     "stoken": private["stoken"],
-                    "pdir_fid": "0",
+                    "pdir_fid": private.get("parent", "0"),
                     "fid_list": fids,
                     "fid_token_list": [items[f] for f in fids],
                     "to_pdir_fid": folder,

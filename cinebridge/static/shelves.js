@@ -4,7 +4,7 @@
 // opaque local IDs only. Search words and filter choices stay in this tab.
 window.createCueShelves = function ({
   stage, visible, data, empty, esc, api, poster, makeFallbackPoster, scale, play, open,
-  findChannel, episodeId, orderedEpisodes, episodeText, seasonText, clock, tags,
+  findChannel, findGap, episodeId, orderedEpisodes, episodeText, seasonText, clock, tags,
 }) {
   const labels = {movie:"电影",series:"剧集",documentary:"纪录片",creator:"UP 主"};
   const rows = () => data()?.items || [];
@@ -32,16 +32,18 @@ window.createCueShelves = function ({
     activeId = "";
     if (reset) { positions.clear(); path = null; }
   }
-  function crumb(entries = []) {
-    return `<nav class="lib-crumb" aria-label="影视库目录">
-      <a href="#library">影视库</a>${entries.map(([text,path]) => `${chevron}<a href="${esc(href(path))}">${esc(text)}</a>`).join("")}
+  function parentBar(key,item=null,season=null) {
+    const showSeasons = item && season!==null;
+    const target = showSeasons ? key+"/"+item.id : key;
+    const back = showSeasons ? "返回选季" : "返回"+labels[key];
+    const note = showSeasons ? dots([item.title,seasonText(season)]) : "";
+    return `<nav class="lib-parent" aria-label="影视库目录">
+      <a class="lib-back" href="${esc(href(target))}">${icon("M19 12H5m6-6-6 6 6 6")}${back}</a>
+      ${note ? `<span class="lib-where">${esc(note)}</span><a class="lib-up" href="${esc(href(key))}">${labels[key]}</a>` : ""}
     </nav>`;
   }
-  function header(title, small, tools="", trail=null) {
-    return `<header class="lib-header">
-      <div>${trail ? crumb(trail) : ""}<h1 tabindex="-1">${esc(title)}</h1>
-      ${small ? `<p class="lib-sub num">${esc(small)}</p>` : ""}</div>
-      <div class="lib-actions">${tools}</div></header>`;
+  function header(title,key) {
+    return parentBar(key)+`<header class="lib-header"><h1 tabindex="-1">${esc(title)}</h1></header>`;
   }
   const channel = (term="") => button("channel",icons.channel+"频道找片",term,"ghost btn-sm");
   function numbers(item, seas) {
@@ -52,19 +54,14 @@ window.createCueShelves = function ({
       const key = episodeId(f);
       byId.set(key, (byId.get(key)||0)+1);
     }
-    const numbered = new Set(episodes.map(e=>e.episode).filter(Boolean));
-    const missing = [];
-    if (seas && numbered.size>1 && Math.max(...numbered) <= 500) {
-      const low = Math.min(...numbered);
-      for (let n = low <= 3 ? 1 : low; n < Math.max(...numbered); n++) if (!numbered.has(n)) missing.push(n);
-    }
-    const ordered = missing.length <= 24 ? [...episodes,...missing.map(episode=>({episode,missing:true}))] : episodes;
-    ordered.sort((a,b)=>(a.episode||10000)-(b.episode||10000));
+    const missing = item.gaps?.[seas] || [];
+    const ordered = cueDiscovery.episodeList(episodes,missing);
     return {episodes,byId,ordered,missing};
   }
-  function episodeCard(f, count) {
-    if (f.missing) return `<div class="lib-episode unavailable" aria-disabled="true">
-      <strong>第 ${f.episode} 集</strong><small>未入库</small></div>`;
+  function episodeCard(f, count, season) {
+    if (f.missing) return `<button type="button" class="lib-episode lib-gap" data-lib="gap" data-season="${season}"
+      data-key="${f.episode}" aria-label="第 ${f.episode} 集，去 Telegram 补集">
+      <strong>第 ${f.episode} 集</strong><small>${icon("M21 21l-5-5M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0")}频道补集</small></button>`;
     const title = episodeText(f);
     const p = f.progress;
     const progress = p?.done ? 100 : p?.duration ? Math.min(100,Math.round(p.at/p.duration*100)) : 0;
@@ -87,9 +84,8 @@ window.createCueShelves = function ({
     const resume = next && button("episode",icons.play+esc(dots([
       next.progress?.at ? "继续播放" : last && last!==next ? "播放下一集" : "播放",
       seasonText(next.season),episodeText(next)])),next.fid,"primary btn-sm");
-    const intro = `<section class="lib-intro">
+    const intro = parentBar(key,item,pick>=0 && seasons.length>1 ? pick : null)+`<section class="lib-intro">
       <span class="lib-portrait">${img(item,true)}</span><div>
-      ${crumb([[labels[key],key],...(pick>=0 && seasons.length>1 ? [[item.title,base]] : [])])}
       <h1 tabindex="-1">${esc(item.title)}</h1>
       <p class="lib-sub num">${esc(dots([item.year,scale(item),item.rating && "★ "+item.rating]))}</p>
       <p class="lib-sub">${esc(dots([...(item.genres||[]),...(item.languages||[])]))}</p>
@@ -101,10 +97,11 @@ window.createCueShelves = function ({
       const tiles = seasons.map(n=>{
         const group = episodes.filter(f=>f.season===n);
         const watched = group.filter(f=>f.progress?.done).length;
+        const gaps = item.gaps?.[n]?.length || 0;
         const note = watched ? `已看 ${watched} / ${group.length} 集` : `${group.length} 集`;
         return `<a class="lib-season" href="${href(base+"/s"+n)}">
           <span class="lib-season-num" aria-hidden="true">${n ? String(n).padStart(2,"0") : "SP"}</span>
-          <span><strong>${seasonText(n)}</strong><small>${note}</small></span>${chevron}</a>`;
+          <span><strong>${seasonText(n)}</strong><small>${note}${gaps ? `<span class="lib-gap-count">缺 ${gaps} 集</span>` : ""}</small></span>${chevron}</a>`;
       }).join("");
       return intro + `<div class="lib-line"><h2>选择季</h2>${channel(item.title)}</div><div class="lib-seasons">${tiles}</div>`;
     }
@@ -114,9 +111,9 @@ window.createCueShelves = function ({
         `<option value="${n}"${n===pick?" selected":""}>${seasonText(n)}</option>`).join("")}</select>${chevron}</label>` : "";
     return intro + `<div class="lib-line"><h2>${seasonText(pick)} <small>${local.length} 集</small></h2>
       <div class="lib-actions">${dropdown}${channel(item.title+" "+seasonText(pick))}</div></div>
-      ${missing.length ? `<p class="lib-sub">网盘未找到第 ${missing.slice(0,10).join("、")} 集${missing.length>10?"等":""}的独立文件。</p>` : ""}
+      ${missing.length ? `<p class="lib-sub">网盘未找到第 ${missing.slice(0,10).join("、")} 集${missing.length>10?"等":""}的独立文件。点虚线卡片去频道查找。</p>` : ""}
       <div class="lib-episodes" role="group" aria-label="${seasonText(pick)}选集">
-        ${ordered.map(f=>episodeCard(f,byId.get(episodeId(f)))).join("")}
+        ${ordered.map(f=>episodeCard(f,byId.get(episodeId(f)),pick)).join("")}
       </div>`;
   }
 
@@ -147,12 +144,12 @@ window.createCueShelves = function ({
     const show = item && item.kind==="series" && shelf(item)===key && key!=="creator";
     if (!show && activeId) dispose();
     let html;
-    if (!rows().length) html = empty();
+    if (!rows().length) html = parentBar(key)+empty();
     else if (show) {
       if (item.id !== activeId) fetchSeries(item);
-      html = selected ? seriesPage(selected,part) : header(item.title,"","",[[labels[key],key]])+
+      html = selected ? seriesPage(selected,part) : header(item.title,key)+
         (error ? button("retry","读取失败，重新加载",item.id,"ghost btn-sm") : '<div class="q-busy" role="status"><span></span>正在整理分集…</div>');
-    } else html = header("这部作品已更新","","",[[labels[key],key]]);
+    } else html = header("这部作品已更新",key);
     stage.innerHTML = `<div class="lib-scroll"><div class="lib-main">${html}</div></div>`;
     const scroller = stage.querySelector(".lib-scroll");
     if (prev!==path) scroller.querySelector("h1")?.focus({preventScroll:true});
@@ -162,6 +159,11 @@ window.createCueShelves = function ({
     if (!use()) return;
     if (selected) {
       const info = find(selected.id);
+      if (info && (info.versions!==selected.versions || info.episodes!==selected.episodes ||
+                   info.updated!==selected.updated)) {
+        fetchSeries(info);
+        return;
+      }
       if (info) Object.assign(selected,info);
     }
     render();
@@ -186,6 +188,7 @@ window.createCueShelves = function ({
     const {lib:action,key} = control.dataset;
     switch (action) {
       case "channel": findChannel(key); break;
+      case "gap": if (selected) findGap(selected,Number(control.dataset.season),Number(key)); break;
       case "correct": void open(key,null,true); break;
       case "tag": tags(selected); break;
       case "episode": play(selected,selected.files.find(f=>f.fid===key),null); break;

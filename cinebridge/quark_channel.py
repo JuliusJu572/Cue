@@ -4,6 +4,7 @@ The crawler only reads bounded pages under t.me/s/<validated name>. It never
 visits links in posts. Only an explicit preview resolves a Quark share.
 """
 
+import heapq
 import json
 import os
 import re
@@ -22,10 +23,11 @@ from cryptography.fernet import InvalidToken
 from pydantic import BaseModel, ConfigDict, Field
 
 from .quark import share_code
+from .quark_episode import Gap, episode_rank, requested_item
 
 KEY = "quark_public_channel_v1"
 MAX_POSTS = 100000
-MAX_SOURCES = 8
+MAX_SOURCES = 12
 SUGGESTIONS = "quark_channel_candidates_v1"
 MAX_HTML = 2 * 1024 * 1024
 PAGE_SIZE = 20
@@ -56,11 +58,48 @@ def clean(value):
 
 def normalized(value):
     value = unicodedata.normalize("NFKC", value).casefold()
-    return re.sub(r"[\W_]+", "", value)
+    value = re.sub(r"[\W_]+", "", value).replace("奧", "奥").replace("惡", "恶")
+    return re.sub(r"(?:恶搞)?恶g之家", "恶搞之家", value)
+
+
+def headline(value):
+    """Ignore references to a different show in a synopsis or cast list."""
+    value = re.split(r"(?:资源描述|描述|剧情简介|简介|演员|主演|导演)\s*[:：]|[。！？]", value, 1)[0]
+    if value.startswith("《") and "》" in value:
+        value = value.partition("》")[0]
+    return normalized(value[:96])
 
 
 def _plain(value):
     return clean(CODE.sub("", re.sub(r"(?:https?://|t\.me/)\S+", "", value)))
+
+
+OTHER_DRIVES = {
+    "alipan.com": "阿里云盘",
+    "aliyundrive.com": "阿里云盘",
+    "pan.baidu.com": "百度网盘",
+    "pan.xunlei.com": "迅雷云盘",
+    "115.com": "115 网盘",
+    "cloud.189.cn": "天翼云盘",
+    "123pan.com": "123 云盘",
+    "drive.google.com": "Google Drive",
+}
+GENERIC_LINK = re.compile(
+    r"^(?:夸克(?:网盘|云盘)?|网盘|下载|度|百[度毒](?:网盘)?|阿里(?:云盘)?|链接|点击(?:下载|保存)|电影|动漫|电视剧|韩剧|剧集|资源|[^\w])+$"
+)
+
+
+def _providers(body):
+    names = []
+    for tag in body.select("a[href]"):
+        try:
+            host = urlsplit(tag["href"]).hostname or ""
+        except ValueError:
+            continue
+        for domain, label in OTHER_DRIVES.items():
+            if host == domain or host.endswith("." + domain):
+                names.append(label)
+    return list(dict.fromkeys(names))
 
 
 def _text_and_links(body):
@@ -79,7 +118,7 @@ def _text_and_links(body):
         elif href.startswith(("https://", "http://", "tg:")):
             tag.replace_with(" " + _plain(tag.get_text(" ", strip=True)) + " ")
     text = body.get_text()
-    result, labels, lines, seen = [], [], [], set()
+    result, labels, lines, seen, nearby = [], [], [], set(), []
     for line in text.split("\n"):
         parts = re.split(r"\x1e(\d+)\x1f", line)
         calls = []
@@ -93,12 +132,14 @@ def _text_and_links(body):
         label = _plain(" ".join(parts[::2]))
         if label:
             lines.append(label)
+            if not GENERIC_LINK.fullmatch(label.strip(" ：:👇↓")):
+                nearby.append(label)
         for href, caption, before, after in calls:
             try:
                 code, pwd = share_code(href)
             except ValueError:
                 continue
-            if code in seen or len(result) >= 24:
+            if code in seen or len(result) >= 64:
                 continue
             # Don't borrow a pickup code from Baidu/Ali or a different line.
             inline = CODE.match(after.strip(" \t,，|·()（）"))
@@ -106,8 +147,11 @@ def _text_and_links(body):
                 pwd = inline[1]
             seen.add(code)
             desc = _plain(before).strip(" ：:·-") or caption
-            if not desc or desc in {"夸克", "夸克网盘", "链接", "点击下载"}:
-                desc = lines[-1] if lines else "夸克网盘"
+            if not desc or GENERIC_LINK.fullmatch(desc.strip(" ：:👇↓")):
+                # A common digest puts the film, quality, other providers and
+                # the Quark URL on separate lines. Stop at the last Quark link.
+                desc = " · ".join(nearby[-3:]) or "夸克网盘"
+            nearby.clear()
             labels.append(desc)
             result.append({"ref": secrets.token_hex(16), "code": code, "pwd": pwd, "label": desc[:90]})
     title = next((s for s in lines if len(normalized(s)) >= 2), "") or next(iter(labels), "频道消息")
@@ -126,6 +170,7 @@ def parse_page(html, name, before=0):
         quote = post.select_one(".js-message_reply_text")
         date = post.select_one("time[datetime]")
         day = date["datetime"][:10] if date else ""
+        providers = _providers(body) if body else []
         title, text, links = _text_and_links(body) if body else ("频道消息", "", [])
         if quote:
             text = (text + " " + _plain(quote.get_text(" ", strip=True)))[:2000]
@@ -136,6 +181,7 @@ def parse_page(html, name, before=0):
                 "title": title,
                 "text": text,
                 "links": links,
+                "providers": providers,
             }
         )
     if not rows:
@@ -314,6 +360,14 @@ class Channel:
             ).start()
             return self._status()
 
+    def _merge(self, posts):
+        for row in posts:
+            prior = self.posts.get(row["id"], {})
+            refs = {v["code"]: v["ref"] for v in prior.get("links", [])}
+            for link in row["links"]:
+                link["ref"] = refs.get(link["code"], link["ref"])
+            self._index(row)
+
     def _page(self, token, name, anchor, cursor, posts, older, head):
         if older and cursor and older >= cursor:
             raise ValueError(NO_PUBLIC)
@@ -322,12 +376,7 @@ class Channel:
             head = False
         if head and not cursor:
             self.data["cutoff"] = max(self.posts, default=0)
-        for row in posts:
-            prior = self.posts.get(row["id"], {})
-            refs = {v["code"]: v["ref"] for v in prior.get("links", [])}
-            for link in row["links"]:
-                link["ref"] = refs.get(link["code"], link["ref"])
-            self._index(row)
+        self._merge(posts)
         if head:
             # Close gaps after a long absence independently of older backfill.
             self.data["gap"] = older if older and older > self.data.get("cutoff", 0) else 0
@@ -400,12 +449,14 @@ class Channel:
             self._ensure()
             name = self.data.get("name")
             rows = list(self.posts.values())
-            if not online or not name:
+            if not query or not name:
                 return rows, ""
             now = time.monotonic()
             self.remote = {q: entry for q, entry in self.remote.items() if now - entry[0] < 1800}
             if query in self.remote:
                 return _union(rows, self.remote[query][1]), ""
+            if not online:
+                return rows, ""
             if now - getattr(self, "requested", -10) < 2:
                 return rows, "请稍后再查询频道历史"
             self.requested = now
@@ -416,6 +467,18 @@ class Channel:
         with self.lock:
             if self.data.get("name") != name:
                 return [], ""
+            # Keep public history fetched on demand searchable on the next visit.
+            # Never persist the keyword or advance either sync cursor. A newer
+            # hit must not raise the cutoff used to detect unseen recent posts.
+            newest = max(self.posts, default=0)
+            room = max(0, MAX_POSTS - len(self.posts))
+            updates = [r for r in extra if r["id"] in self.posts]
+            older = [r for r in extra if r["id"] < newest and r["id"] not in self.posts][:room]
+            if updates or older:
+                self._merge(updates + older)
+                self.data["limited"] = len(self.posts) >= MAX_POSTS
+                self._save(updates + older)
+                rows = list(self.posts.values())
             if len(self.remote) >= 20:
                 self.remote.pop(next(iter(self.remote)))
             self.remote[query] = (now, extra)
@@ -443,10 +506,19 @@ class Search(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     query: str = Field(default="", max_length=100)
     page: int = Field(default=1, ge=1, le=MAX_POSTS * MAX_SOURCES // PAGE_SIZE)
-    only: bool = True
+    only: bool = False
+    related: bool = False
+    gap: Gap | None = None
+    before: int = Field(default=0, ge=0, le=99999999999)
     anchor: bool = False
     source: str = Field(default="", pattern=f"^(?:{NAME})?$")
     online: bool = False
+
+
+class PublicPost(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    name: str = Field(pattern=f"^{NAME}$")
+    post: int = Field(ge=1, le=99999999999)
 
 
 class Update(BaseModel):
@@ -472,6 +544,9 @@ class Channels:
                 "CREATE TABLE IF NOT EXISTS quark_feed (slot TEXT, block INTEGER, value BLOB NOT NULL, PRIMARY KEY(slot,block))"
             )
         self.store = store
+        self.direct = {}
+        self.verdicts = {}
+        self.generation = 0
         self.slots = [Channel(store, KEY if not i else f"{KEY}_{i}") for i in range(MAX_SOURCES)]
 
     def suggestions(self):
@@ -501,6 +576,9 @@ class Channels:
 
     def clear(self, name=""):
         with self.lock:
+            self.generation += 1
+            self.direct.clear()
+            self.verdicts.clear()
             if not name:
                 with self.store.write_db() as db:
                     db.execute("DELETE FROM settings WHERE key=?", (SUGGESTIONS,))
@@ -525,25 +603,80 @@ class Channels:
                 return free.start(address)
             for slot in self.slots:
                 name = slot.status().get("name")
-                if name and (not source or name == source):
+                if name and (not source or name.casefold() == source.casefold()):
                     slot.start(automatic=automatic)
             return {"started": True}
 
     def resolve(self, ref):
+        with self.lock:
+            when, code, pwd = self.direct.get(ref, (0, None, None))
+            if code and when > time.monotonic():
+                return "https://pan.quark.cn/s/" + code, pwd
         for slot in self.slots:
             result = slot.resolve(ref)
             if result:
                 return result
         raise ValueError("分享已更新或过期，请返回频道重新搜索")
 
-    def search(self, request, imported=()):
+    def note_preview(self, ref, available):
+        # Only an explicit user preview contacts Quark. Never assume an
+        # untested URL works, and never permanently hide a rejected code.
+        with self.lock:
+            self.verdicts[ref] = (time.monotonic() + 1800, available)
+            if len(self.verdicts) > 512:
+                self.verdicts.pop(next(iter(self.verdicts)))
+
+    def _previews(self):
+        with self.lock:
+            now = time.monotonic()
+            return {ref: ok for ref, (expiry, ok) in self.verdicts.items() if expiry > now}
+
+    def public_post(self, name, number, imported=()):
+        """Resolve an exact public permalink, never a neighbouring message."""
+        previews = self._previews()
+        for slot in self.slots:
+            with slot.lock:
+                if slot.status().get("name", "").casefold() == name.casefold():
+                    row = slot.posts.get(number)
+                    if row:
+                        return result_row(name, row, imported, previews=previews)
+        with self.lock:
+            generation = self.generation
+        rows, _ = fetch(name, before=number + 1)
+        row = next((r for r in rows if r["id"] == number), None)
+        if not row:
+            raise ValueError("此条公开消息不可见或已删除，请核对原帖")
+        with self.lock:
+            if generation != self.generation:
+                raise ValueError("请重新连接夸克网盘")
+            now = time.monotonic()
+            self.direct = {k: v for k, v in self.direct.items() if v[0] > now}
+            for link in row["links"]:
+                self.direct[link["ref"]] = (now + 1800, link["code"], link["pwd"])
+            while len(self.direct) > 512:
+                self.direct.pop(next(iter(self.direct)))
+        return result_row(name, row, imported, previews=previews)
+
+    def search(self, request, imported=(), aliases=()):
         query = request.query
         if request.online and (
             not normalized(query)
-            or re.search(r"(?:https?://|magnet:|pan\.quark\.cn|密码|提取码|cookie|token=)", query, re.I)
+            or re.search(
+                r"(?:https?://|(?:t|telegram)\.me/|magnet:|pan\.quark\.cn|密码|提取码|cookie|token=)",
+                query,
+                re.I,
+            )
         ):
             raise ValueError("在线检索仅支持公开的片名或关键词")
         terms = [normalized(word) for word in query.split() if normalized(word)]
+        alternate = (
+            tuple(dict.fromkeys(normalized(a) for a in aliases if len(normalized(a)) >= 2))[:8]
+            if terms
+            else ()
+        )
+        alternatives = [terms] + [[term] for term in alternate if term != "".join(terms)]
+        other = filtered = transferable = related = 0
+        previews = self._previews()
         with self.lock:
             info = [(slot, slot.status()) for slot in self.slots]
         sources = [
@@ -552,7 +685,8 @@ class Channels:
         selected = [
             (slot, item)
             for slot, item in info
-            if item.get("name") and (not request.source or request.source == item["name"])
+            if item.get("name")
+            and (not request.source or request.source.casefold() == item["name"].casefold())
         ]
         results = []
         errors = []
@@ -561,7 +695,7 @@ class Channels:
             return pair[0].rows(query, request.online)
 
         if request.online and len(selected) > 1:
-            with ThreadPoolExecutor(max_workers=2) as pool:
+            with ThreadPoolExecutor(max_workers=3) as pool:
                 pages = list(pool.map(read, selected))
         else:
             pages = [read(pair) for pair in selected]
@@ -569,47 +703,142 @@ class Channels:
             if error:
                 errors.append(src["name"] + " · " + error)
             for post in posts:
-                if request.only and not post["links"]:
+                if request.before and post["id"] >= request.before:
                     continue
                 if request.anchor and src.get("anchor") and post["id"] >= src["anchor"]:
                     continue
-                score = 0
-                if terms:
-                    title = post.get("_title") or normalized(post["title"])
-                    text = post.get("_text") or normalized(post["text"] + " " + post["day"])
-                    if not all(word in text or word in title for word in terms):
+                if not terms and not request.gap:
+                    if post["links"]:
+                        transferable += 1
+                    elif request.only:
+                        filtered += 1
                         continue
-                    score = sum(word in title for word in terms) + int(title.startswith(terms[0]))
-                results.append((score, post["day"], post["id"], src["name"], post))
-        results.sort(key=lambda p: p[:3], reverse=True)
+                    results.append((0, post["day"], post["id"], src["name"], post, "", ()))
+                    continue
+                title = post.get("_title") or normalized(post["title"])
+                text = post.get("_text") or normalized(post["text"] + " " + post["day"])
+                if len(alternatives) == 1 and len(terms) == 1:
+                    words = terms if terms[0] in text or terms[0] in title else None
+                else:
+                    words = next((a for a in alternatives if all(w in text or w in title for w in a)), None)
+                if words is None:
+                    continue
+                label_hits = []
+                if words and len(post["links"]) > 1:
+                    label_hits = [
+                        i
+                        for i, v in enumerate(post["links"])
+                        if all(w in headline(v["label"]) for w in words)
+                    ]
+                if request.gap and label_hits:
+                    # A digest may link several seasons separately, often with
+                    # the wrong one first. Rank each matched link independently.
+                    labels = [
+                        (episode_rank(post["links"][i]["label"], request.gap)[0], i) for i in label_hits
+                    ]
+                    label_hits = [i for n, i in sorted(labels, key=lambda v: -v[0]) if n >= 0]
+                    if not label_hits:
+                        other += 1
+                        continue
+                rank, hint = 0, ""
+                title_words = headline(post["title"]) if words else title
+                title_hit = all(w in title_words for w in words)
+                if request.gap:
+                    context = post["links"][label_hits[0]]["label"] if label_hits else post["title"]
+                    if len(normalized(context)) < 5 and not label_hits:
+                        context += " " + post["text"][:130]
+                    # A synopsis can mention a completely different show, even with
+                    # season numbers. Keep such matches out of the automatic shortlist.
+                    side_story = re.search(
+                        r"特别[集篇]|特別[集篇]|番外|剧场版|電影版|电影版|衍生电影", context
+                    )
+                    if words and ((not title_hit and not label_hits) or side_story):
+                        if not request.related:
+                            related += 1
+                            continue
+                        rank, hint = 0, "特别篇" if side_story else "仅正文提及"
+                    else:
+                        rank, hint = episode_rank(context, request.gap)
+                        if rank < 0:
+                            other += 1
+                            continue
+                shares = bool(post["links"])
+                if request.only and not shares:
+                    filtered += 1
+                    continue
+                if shares:
+                    transferable += 1
+                score = 0
+                if words:
+                    # Keep matches in unrelated synopses below actual title hits.
+                    score = (6 if title_hit or label_hits else 0) + 4 * int(shares)
+                    score += int(title.startswith(words[0]))
+                    if request.gap:
+                        score += 12 * rank
+                    if previews and shares:
+                        primary = [post["links"][n] for n in label_hits] if label_hits else post["links"]
+                        statuses = [previews.get(v["ref"]) for v in primary]
+                        if True in statuses:
+                            score += 2
+                        elif all(v is False for v in statuses):
+                            score -= 6
+                results.append((score, post["day"], post["id"], src["name"], post, hint, label_hits))
         start = (request.page - 1) * PAGE_SIZE
-        items = []
-        for _, day, pid, name, post in results[start : start + PAGE_SIZE]:
-            shares = [
-                {"ref": v["ref"], "label": v["label"], "imported": v["ref"] in imported}
-                for v in post["links"]
-            ]
-            excerpt = re.sub(r"^(?:名称|标题|片名)\s*[:：]\s*", "", post["text"])
-            excerpt = re.sub(r"^描述\s*[:：]\s*", "", excerpt.removeprefix(post["title"]).strip())
-            items.append(
-                {
-                    "source": name,
-                    "post": pid,
-                    "day": day,
-                    "title": post["title"],
-                    "excerpt": excerpt[:160],
-                    "shares": shares,
-                }
-            )
+        first = heapq.nlargest(start + PAGE_SIZE, results, key=lambda p: p[:3])
+        items = [
+            result_row(name, post, imported, query, hint, hits, previews)
+            for _, _, _, name, post, hint, hits in first[start:]
+        ]
         return {
             "sources": sources,
             "candidates": self.suggestions(),
+            "capacity": MAX_SOURCES,
+            "quark_total": transferable,
+            "hidden": filtered,
+            "other_episodes": other,
+            "related": related,
             "total": len(results),
             "items": items,
             "page": request.page,
             "errors": errors,
             "has_more": start + len(items) < len(results),
         }
+
+
+def result_row(name, post, imported, query="", hint="", hits=(), previews=None):
+    shares = []
+    for idx, v in enumerate(post["links"]):
+        shares.append(
+            {
+                "ref": v["ref"],
+                "label": v["label"],
+                "imported": v["ref"] in imported,
+                "matched": idx in hits,
+                "preview": (previews or {}).get(v["ref"]),
+            }
+        )
+    if hits:
+        matched = set(hits)
+        shares = [shares[n] for n in hits] + [s for n, s in enumerate(shares) if n not in matched]
+    excerpt = re.sub(r"^(?:名称|标题|片名)\s*[:：]\s*", "", post["text"])
+    excerpt = re.sub(r"^描述\s*[:：]\s*", "", excerpt.removeprefix(post["title"]).strip())
+    if query:
+        at = excerpt.lower().find(query.split()[0].lower())
+        if at > 80:
+            excerpt = "…" + excerpt[at - 42 :]
+    providers = list(post.get("providers", []))
+    if not shares and not providers:
+        providers = [n for n in ("阿里云盘", "百度网盘", "迅雷云盘", "天翼云盘") if n in post["text"]]
+    return {
+        "source": name,
+        "post": post["id"],
+        "day": post["day"],
+        "title": shares[0]["label"] if hits and len(shares) > 1 else post["title"],
+        "excerpt": excerpt[:160],
+        "shares": shares,
+        "providers": providers,
+        "hint": hint,
+    }
 
 
 def mount_channel(router, library):
@@ -622,7 +851,24 @@ def mount_channel(router, library):
             epoch = library.epoch
         if not session:
             raise ValueError("请先连接夸克网盘")
-        result = channels.search(body, session.get("channel_imports", []))
+        aliases = ()
+        if body.gap:
+            show = requested_item(library.cinema, body.gap)
+            if normalized(body.query) == normalized(show["title"]):
+                aliases = [show["original"], show["localTitle"], *show["aliases"]]
+        result = channels.search(body, session.get("channel_imports", []), aliases)
+        if epoch != library.epoch:
+            raise ValueError("请重新连接夸克网盘")
+        return result
+
+    @router.post("/channel/post")
+    def public_post(body: PublicPost):
+        with library.lock:
+            session = library.read()
+            epoch = library.epoch
+        if not session:
+            raise ValueError("请先连接夸克网盘")
+        result = channels.public_post(body.name, body.post, session.get("channel_imports", []))
         if epoch != library.epoch:
             raise ValueError("请重新连接夸克网盘")
         return result

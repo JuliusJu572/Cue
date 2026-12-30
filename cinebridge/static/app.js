@@ -17,7 +17,7 @@
   const publicPlaceholder = searchInput.placeholder;
   try {
     const saved = localStorage.getItem("cue-search-scope");
-    if (["quark","channel"].includes(saved)) scope.value = saved;
+    if (["auto","public","quark","channel"].includes(saved)) scope.value = saved;
   } catch { /* 浏览器可禁用本地存储 */ }
 
   function inLibrary() {
@@ -45,14 +45,20 @@
   function updateScope() {
     const publicNotice = $(".hero-notice-btn");
     if (publicNotice) publicNotice.hidden = Boolean(privateSearch());
-    scope.parentElement.hidden = !state.data?.quark_connected || inLibrary();
-    if (inLibrary()) {
-      searchInput.placeholder = "搜索片名、导演、标签或单期标题";
+    scope.parentElement.hidden = !state.data?.quark_connected;
+    if (inLibrary() && (!state.data?.quark_connected || scope.value==="auto")) {
+      scope.parentElement.classList.remove("active");
+      searchInput.placeholder = "片名、标签或 Telegram 链接";
       searchInput.setAttribute("aria-label", "搜索夸克影视库");
       return;
     }
     scope.parentElement.classList.toggle("active", Boolean(privateSearch()));
-    const hint = scope.value === "channel" ? "搜索频道消息" : "搜索我的夸克网盘";
+    if (state.data?.quark_connected && scope.value==="auto") {
+      searchInput.placeholder="搜夸克、频道或粘贴 t.me 链接";
+      searchInput.setAttribute("aria-label","搜索夸克与 Telegram");
+      return;
+    }
+    const hint = scope.value === "channel" ? "搜索 Telegram 消息或链接" : "搜索我的夸克网盘";
     searchInput.placeholder = privateSearch() ? hint : publicPlaceholder;
     searchInput.setAttribute("aria-label", privateSearch() ? hint : "搜索电影或剧集");
   }
@@ -2491,7 +2497,7 @@
       state.searchFilledFromCard = true;
       syncSearchInputDecor();
     }
-    runSearch(q);
+    runSearch(q,{publicOnly:scope.value==="auto"});
   }
 
   window.addEventListener("resize", () => {
@@ -2577,7 +2583,7 @@
     mount: html => openDrawerWithMode("cinema", html),
     active: () => state.drawerMode === "cinema",
     visible: inLibrary,
-    findChannel:query => openQuark({channel:true,query}),
+    findChannel:(query,options={}) => openQuark({channel:true,query,...options}),
     connect: () => openQuark(),
     close: () => closeDrawer(),
     refresh: (reset = false) => {
@@ -2615,13 +2621,15 @@
       state.data.quark_connected = connected;
       cinema.authChanged(connected);
       if (!connected) {
-        scope.value = "public";
+        scope.value = "auto";
         try { localStorage.removeItem("cue-search-scope"); } catch {}
       }
       renderTopbarAndDock();
       void loadState({silent:true}).catch(() => {});
     },
     showLibrary: refreshLibrary,
+    episodeReady:() => cinema.load(false,true,true),
+    close:()=>closeDrawer(),
     includeFolder: folder => cinema.includeFolder(folder),
   });
 
@@ -4069,21 +4077,27 @@ volumes:
       openQuark({ link: q });
       return;
     }
-    if (/^(?:https?:\/\/)?t\.me\//i.test(q)) {
+    const telegram = cueDiscovery.telegram(q);
+    if (telegram || /(?:^|\s)(?:https?:\/\/)?(?:t\.me|telegram\.me)\//i.test(q)) {
+      if (!telegram || telegram.invalid) return showToast("请粘贴一个完整的 Telegram 公开频道或帖子链接");
       searchInput.value = ""; searchInput.blur(); syncSearchInputDecor();
-      if (!state.data?.quark_connected) { openQuark(); return; }
-      openQuark({channel:true, address:q});
+      openQuark({channel:true,telegram,query:telegram.query || ""});
       return;
     }
-    if (!publicOnly && inLibrary()) {
+    if (!publicOnly && inLibrary() && !state.data?.quark_connected) return openQuark();
+    if (!publicOnly && state.data?.quark_connected && scope.value!=="public") {
       searchInput.blur();
-      cinema.list(q);
-      return;
-    }
-    if (!publicOnly && privateSearch()) {
-      searchInput.blur();
-      if (q.length > 100) return showToast("夸克搜索词最多 100 个字符");
-      openQuark({query:q, channel:scope.value === "channel"});
+      if (q.length > 100) return showToast("搜索词最多 100 个字符");
+      if (scope.value==="auto") {
+        let found = cinema.search(q);
+        if (found===null) {
+          await cinema.load(false,true,true);
+          if (q!==searchInput.value.trim() || !state.data?.quark_connected) return;
+          found = cinema.search(q);
+        }
+        if (found) return;
+      }
+      openQuark({query:q, channel:scope.value==="channel", fallback:scope.value==="auto"});
       return;
     }
     if (searchInput && document.activeElement === searchInput) {

@@ -12,10 +12,11 @@ from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import quark, quark_stream
+from . import quark, quark_fill, quark_stream
 from .core import parse_host_header
 from .quark_channel import Channels, mount_channel
 from .quark_cinema import Cinema
+from .quark_episode import Gap, destinations, requested_item, share_match
 from .quark_targets import mount_targets
 from .quark_wall_routes import mount_wall
 
@@ -82,7 +83,17 @@ class Folder(Body):
     name: str = Field(min_length=1, max_length=255)
 
 
+class Browse(Identifier):
+    folder: Fid
+    page: int = Field(default=1, ge=1, le=10000)
+
+
+class TransferStatus(Body):
+    job: str = Field(default="", pattern=r"^(?:[0-9a-f]{32})?$")
+
+
 class Preview(Body):
+    gap: Gap | None = None
     link: str = Field(default="", max_length=2048)
     channel_ref: str = Field(default="", pattern=r"^(?:[0-9a-f]{32})?$")
     passcode: str = Field(default="", max_length=16)
@@ -90,6 +101,9 @@ class Preview(Body):
 
 
 class Save(Identifier):
+    season_ticket: str = Field(default="", max_length=128)
+    manual_path: str = Field(default="", max_length=4096)
+    reviewed: bool = False
     folder: Fid
     fids: list[Fid] = Field(min_length=1, max_length=quark.PAGE_SIZE)
 
@@ -112,6 +126,7 @@ class QuarkLibrary:
         self.page_version = 0
         self.cinema = Cinema(self)
         self.channel = Channels(store)
+        self.transfers = quark_fill.EpisodeTransfers(self)
 
     def pool(self):
         # Call under self.lock. HTTPTransport pools sockets only. Each individual
@@ -128,6 +143,7 @@ class QuarkLibrary:
         self.channel.stop()
         self.cinema.stop()
         with self.lock:
+            self.transfers.stop()
             self.epoch += 1
             self.invalidate_pages()
             self.keys.clear()
@@ -136,6 +152,7 @@ class QuarkLibrary:
                 self._pool = None
 
     def reset(self):
+        self.transfers.stop()
         self.invalidate_pages()
         self.pending = None
         self.keys.clear()
@@ -266,13 +283,15 @@ def attach_quark(app, store, guard_demo):
 
     @router.get("/status")
     def status():
+        library.transfers.resume()
         with library.lock:
             current = library.read()
             return {
                 "connected": bool(current),
                 "account": current.get("account", ""),
                 "home": current.get("home", ROOT),
-                "pending": bool(current.get("task")),
+                "pending": bool(current.get("task"))
+                or current.get("fill", {}).get("state") in quark_fill.ACTIVE,
             }
 
     @router.post("/qr/start")
@@ -329,31 +348,80 @@ def attach_quark(app, store, guard_demo):
             client.create_folder(body.folder, body.name)
             return {"created": True}
 
+    @router.post("/library/destination")
+    def destination(body: Gap):
+        epoch = library.epoch
+        result = destinations(library, body)
+        with library.lock:
+            if epoch != library.epoch:
+                raise HTTPException(401, "请重新连接网盘")
+            ticket = library.issue("season", {"gap": body.model_dump(), "paths": result["paths"]}, 1800)
+        return {**result, "ticket": ticket}
+
+    def page_ticket(listing, private, trail, gap):
+        if gap:
+            for row in listing["items"]:
+                row["match"] = share_match(row, [r["name"] for r in trail], gap)
+            private["gap"] = gap.model_dump()
+        private["trail"] = trail
+        private["choices"] = {r["fid"]: r for r in listing["items"]}
+        return {**listing, "trail": trail, "id": library.issue("share", private, 600)}
+
     @router.post("/share/preview")
     def preview(body: Preview):
         with library.connected() as (client, _):
             if bool(body.channel_ref) == bool(body.link):
                 raise ValueError("请选择一条频道分享，或输入一个夸克分享链接")
+            if body.gap:
+                requested_item(library.cinema, body.gap)
             link, code = library.channel.resolve(body.channel_ref) if body.channel_ref else (body.link, "")
-            listing, private = client.preview(link, body.passcode or code, body.page)
+            try:
+                listing, private = client.preview(link, body.passcode or code, body.page)
+            except quark.ProviderRejected:
+                if body.channel_ref:
+                    library.channel.note_preview(body.channel_ref, False)
+                raise
             if body.channel_ref:
+                library.channel.note_preview(body.channel_ref, True)
                 private["channel_ref"] = body.channel_ref
-            return {**listing, "id": library.issue("share", private, 300)}
+            return page_ticket(listing, private, [], body.gap)
 
-    def remember_import(session, ref):
-        if ref:
-            old = session.get("channel_imports", [])
-            session["channel_imports"] = [ref, *(item for item in old if item != ref)][:500]
+    @router.post("/share/browse")
+    def browse(body: Browse):
+        with library.connected() as (client, _):
+            parent = library.resolve(body.id, "share")
+            trail = parent["trail"]
+            child = parent["choices"].get(body.folder)
+            if body.folder == "0":
+                trail = []
+            elif body.folder in [v["folder"] for v in trail]:
+                trail = trail[: next(n + 1 for n, v in enumerate(trail) if v["folder"] == body.folder)]
+            elif child and child["kind"] == "folder" and len(trail) < 16:
+                trail = [*trail, {"folder": body.folder, "name": child["name"]}]
+            else:
+                raise ValueError("请打开当前分享中的子目录")
+            listing, private = client.share_page(parent, body.folder, body.page)
+            if parent.get("channel_ref"):
+                private["channel_ref"] = parent["channel_ref"]
+            gap = Gap(**parent["gap"]) if parent.get("gap") else None
+            return page_ticket(listing, private, trail, gap)
 
     @router.post("/share/save")
     def save(body: Save):
         with library.connected() as (client, session):
-            if session.get("task"):
+            if session.get("task") or session.get("fill", {}).get("state") in quark_fill.ACTIVE:
                 raise ValueError("有转存任务未确认，请先查看进度")
             private = library.resolve(body.id, "share")
-            if not all(private["tokens"].get(f) for f in body.fids):
+            if len(body.fids) != len(set(body.fids)) or not all(private["tokens"].get(f) for f in body.fids):
                 raise ValueError("请选择当前分享内的文件")
-            # Consume before the remote write. A lost reply must not silently replay the transfer.
+            job = None
+            if private.get("gap"):
+                try:
+                    job = quark_fill.prepare(library, client, private, body)
+                except ValueError as exc:
+                    # This happens strictly before consuming a ticket or writing to Quark.
+                    raise HTTPException(409, str(exc)) from None
+            # A lost response must not silently replay a write.
             del library.keys[body.id]
             library.invalidate_pages()
             task = client.save(private, body.fids, body.folder)
@@ -362,25 +430,46 @@ def attach_quark(app, store, guard_demo):
                 session["task"] = {"id": task, "retry": 0}
                 if ref:
                     session["task"]["channel_ref"] = ref
+                if job:
+                    session["task"]["fill"] = job["id"]
             else:
-                remember_import(session, ref)
-            return {"status": "pending" if task else "completed"}
+                quark_fill.remember_import(session, ref)
+            if job:
+                job["state"] = "pending" if task else "indexing"
+                session["fill"] = job
+        if job:
+            library.transfers.resume()
+            return {"status": "pending", "fill": quark_fill.public(job)}
+        return {"status": "pending" if task else "completed"}
 
     @router.post("/share/status")
-    def check():
-        with library.connected() as (client, session):
-            task = session.get("task")
-            if not task:
-                return {"status": "idle"}
-            state = client.task(task["id"], task["retry"])
-            if state == "pending":
-                session["task"] = {**task, "retry": task["retry"] + 1}
-            else:
-                library.invalidate_pages()
-                if state == "completed":
-                    remember_import(session, task.get("channel_ref"))
-                del session["task"]
-            return {"status": state}
+    def check(body: TransferStatus | None = None):
+        with library.lock:
+            session = library.read()
+            job = session.get("fill")
+            expected = body and body.job
+            if expected and (not job or expected != job["id"]):
+                raise ValueError("这次补集进度已过期，请到影视库核对")
+            if job and (expected or job["state"] in (*quark_fill.ACTIVE, "check")):
+                if job["state"] == "check":
+                    job["state"] = "pending"
+                    library.write(session)
+                library.transfers.resume()
+                state = "pending" if job["state"] in quark_fill.ACTIVE else job["state"]
+                return {"status": state, "fill": quark_fill.public(job)}
+            with library.connected() as (client, session):
+                task = session.get("task")
+                if not task:
+                    return {"status": "idle"}
+                state = client.task(task["id"], task["retry"])
+                if state == "pending":
+                    session["task"] = {**task, "retry": task["retry"] + 1}
+                else:
+                    library.invalidate_pages()
+                    if state == "completed":
+                        quark_fill.remember_import(session, task.get("channel_ref"))
+                    del session["task"]
+                return {"status": state}
 
     @router.post("/play")
     def play(body: Open):

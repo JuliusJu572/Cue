@@ -18,6 +18,7 @@ jobs:
       - run: ruff check cinebridge tests scripts/start_quark.py
       - run: node --check cinebridge/static/app.js
       - run: node --check cinebridge/static/quark.js
+      - run: node --check cinebridge/static/quark-discovery.js
       - run: node --check cinebridge/static/quark-player.js
       - run: node --check cinebridge/static/quark-targets.js
       - run: node --check cinebridge/static/cinema.js

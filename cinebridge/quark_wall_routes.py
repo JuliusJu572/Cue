@@ -66,7 +66,8 @@ class Progress(Body):
 def mount_wall(router, cinema):
     @router.get("/library")
     def index(revision: str = ""):
-        return cinema.wall(revision)
+        filling = cinema.library.transfers.resume()
+        return dict(cinema.wall(revision), filling=filling)
 
     @router.post("/library/scan")
     def refresh(body: Refresh):

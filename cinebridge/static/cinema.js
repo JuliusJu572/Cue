@@ -102,7 +102,7 @@ window.createCueCinema = function ({
     const advanced = ["quality","rating","watched","length","directors"].filter(k=>p[k]).length;
     const guidance = !missing.length || !items().some(i=>section(i)===category) ? "" :
       (busy() || data.online && data.tagsDue) ? "正在匹配影片资料，可先使用其他条件。" :
-      "暂缺"+missing.join("、")+"资料。"+(!data.online ? "可在管理影视库中开启在线匹配。" :
+      "暂缺"+missing.slice(0,10).join("、")+"资料。"+(!data.online ? "可在管理影视库中开启在线匹配。" :
         missing.some(v=>v!=="年代") ? "可在影片详情中编辑标签或重新匹配。" : "可在影片详情中重新匹配。");
     const picker = `<details class="cine-picker">
       <summary class="cine-action ${summary?"is-filtered":""}" aria-label="筛选" title="${esc(summary||"筛选")}">
@@ -306,12 +306,19 @@ window.createCueCinema = function ({
     try {
       const result = await api(`/api/quark/library?revision=${data?.revision || ""}`, {signal:controller.signal});
       if (request !== controller || account !== generation) return;
+      const wasFilling = data?.filling;
       const wasBusy = busy(), changed = Boolean(result.items) || error || disconnected || wasBusy !== (result.status.state === "busy");
       disconnected = false;
       error = "";
       data = {...data, ...result};
       if (result.items) build();
       if (changed || !items().length) refresh();
+      if (wasFilling && !data.filling && result.items && active() && page?.mode==="detail") {
+        const currentItem = page.item;
+        if (currentItem?.gaps && Object.keys(currentItem.gaps).length) {
+          void open(currentItem.id,page.prev,false,"",page.season);
+        }
+      }
       if (automatic && result.refresh && !busy()) {
         const started = await post("library/scan", {automatic:true}, controller.signal);
         if (request !== controller || generation !== account) return;
@@ -338,7 +345,8 @@ window.createCueCinema = function ({
     } finally {
       if (request === controller) {
         request = null;
-        if (busy() && visible()) timer = setTimeout(() => void load(), 1800);
+        if (data?.filling) timer = setTimeout(() => void load(false,false,true), 2400);
+        else if (busy() && visible()) timer = setTimeout(() => void load(), 1800);
       }
     }
   }
@@ -354,7 +362,8 @@ window.createCueCinema = function ({
     stop();
     page = {mode, prev, ...state, controller:new AbortController()};
     mount(`<div class="drawer-head cinema-head">
-      <div class="drawer-head-left">${prev ? button("back","‹ 返回","drawer-back-btn") : ""}
+      <div class="drawer-head-left">${prev ? button("back","‹ 返回","drawer-back-btn") :
+        shelves.use() ? button("return-shelf","‹ 返回选集","drawer-back-btn") : ""}
         <h2 class="drawer-title" id="drawer-title" title="${esc(title)}">${esc(title)}</h2></div>
       ${tools ? `<div class="drawer-head-right">${tools}</div>` : ""}
       <button type="button" class="icon-close" data-action="close-drawer" aria-label="关闭影视库详情">×</button></div>
@@ -412,17 +421,26 @@ window.createCueCinema = function ({
     const container = get("#cinema-rows");
     if (!container) return;
     const q = normalized(page.query);
-    const words = page.query.trim().split(/\s+/).map(normalized).filter(Boolean);
+    const rows = matching(page.query,page.tab);
+    renderList(rows,container,q);
+  }
+  function matching(term,tab="all") {
+    const words = term.trim().split(/\s+/).map(normalized).filter(Boolean);
     const collections = (data?.collections||[]).filter(c=>words.length && words.every(w=>normalized(c.title).includes(w)));
     const groupHits = new Set(collections.flatMap(c=>c.members));
     const rows = items().filter(i => (groupHits.has(i.id) || words.every(w=>titleMatches(i,w) || topicMatch(i,w))) &&
-      (page.tab === "recent" ? i.last : page.tab === "pending" ? pending(i) : page.tab === "editions" ? i.editions > 0 : true));
-    if (page.tab === "recent") rows.sort((a,b) => b.last-a.last);
+      (tab === "recent" ? i.last : tab === "pending" ? pending(i) : tab === "editions" ? i.editions > 0 : true));
+    if (tab === "recent") rows.sort((a,b) => b.last-a.last);
     else if (collections.length===1) {
       const rank = new Map(collections[0].members.map((id,index)=>[id,index]));
       rows.sort((a,b)=>(rank.get(a.id)??Infinity)-(rank.get(b.id)??Infinity));
     }
+    return rows;
+  }
+  function renderList(rows,container,q) {
     get("#cinema-results").textContent = `${rows.length} 项`;
+    const extra = page.query.trim() && page.query.length<=100 ? `<div class="cinema-tg-next">
+      ${button("also-search","在 Telegram 频道中查找 ›","text-link")}</div>` : "";
     // Bound canvas fallbacks and DOM size, even for a large offline library.
     const more = rows.length > page.limit ? button("more","查看更多","ghost btn-sm") : "";
     container.innerHTML = rows.length ? `<ul class="row-list q-list">${rows.slice(0,page.limit).map(item =>
@@ -436,6 +454,7 @@ window.createCueCinema = function ({
         ${more ? `<div class="q-pages"><span class="help">已显示 ${page.limit} 项</span>${more}</div>` : ""}`
       : `<p class="help q-center">${page.query ? "没有找到相关影片" : page.tab === "recent" ? "播放后，最近看过的影片会出现在这里" :
         page.tab === "pending" ? "没有待匹配的影片" : page.tab === "editions" ? "没有多版本的内容" : esc(status())}</p>`;
+    if (extra) container.insertAdjacentHTML("beforeend",extra);
   }
   root.addEventListener("error", e => {
     const id = e.target.dataset?.art;
@@ -458,7 +477,7 @@ window.createCueCinema = function ({
     }
   }
 
-  async function open(id, prev = null, correction = false, issueQuery = "") {
+  async function open(id, prev = null, correction = false, issueQuery = "", season = undefined) {
     const summary = items().find(i => i.id === id);
     const owner = show("loading", summary?.title || "夸克影视库",
       `<div class="q-busy" role="status"><span></span>正在读取影片…</div>`, {prev});
@@ -466,7 +485,7 @@ window.createCueCinema = function ({
       const item = await api(`/api/quark/library/item/${id}`, {signal:owner.controller.signal});
       if (!current(owner)) return;
       if (correction) matchForm({item,prev});
-      else if (series(item)) detail(item, prev,undefined,issueQuery || undefined);
+      else if (series(item)) detail(item, prev,season,issueQuery || undefined);
       else play(item, mostRecent(item.files) || item.files[0], prev);
     } catch (err) {
       if (current(owner)) get(".drawer-body").innerHTML = '<p id="cinema-error" class="help q-center" role="alert"></p>';
@@ -574,20 +593,16 @@ window.createCueCinema = function ({
     return editions;
   }
 
-  function numberingNote(files) {
-    const nums = new Set(files.map(f => f.episode).filter(Boolean));
-    const high = Math.max(0,...nums);
-    const start = Math.min(...nums);
-    const missing = [];
-    // Only flag gaps in local numbering. A split season may start above 1.
-    if (high <= 500 && nums.size >= 2) {
-      for (let n=start <= 3 ? 1 : start; n < high && missing.length < 10; ++n) {
-        if (!nums.has(n)) missing.push(n);
-      }
-    }
+  function findGap(item,season,episode,owner=null) {
+    if (!item.gaps?.[season]?.includes(episode)) return;
+    const gap = cueDiscovery.gap(item,season,episode);
+    const returnSeries = owner ? () => open(item.id,owner.prev,false,"",season) : null;
+    findChannel(item.title.slice(0,100),{gap,returnSeries});
+  }
+  function numberingNote(files,missing) {
     const conflicts = files.filter(f => f.checkSeasons?.length).map(f => f.episode);
     const notes = [];
-    if (missing.length) notes.push(`未找到第 ${missing.join("、")} 集的文件${missing.length === 10 ? "等" : ""}`);
+    if (missing.length) notes.push(`未找到第 ${missing.join("、")} 集的文件${missing.length > 10 ? "等" : ""}`);
     if (conflicts.length) notes.push(`第 ${conflicts.join("、")} 集与其他季的同集号文件大小和时长相同，已保留各季标注。`);
     return notes.length ? `<p class="help cinema-numbering">${esc(notes.join("。"))}</p>` : "";
   }
@@ -601,6 +616,7 @@ window.createCueCinema = function ({
     const season = selected ?? suggested.season;
     const seasons = [...new Set(episodes.map(f => f.season))];
     const inSeason = episodes.filter(f => f.season === season);
+    const missing = item.gaps?.[season] || [];
     const editions = versionCounts(item);
     const next = season === suggested.season ? suggested : mostRecent(inSeason) || inSeason[0] || suggested;
     const label = next.progress?.at ? `继续播放 ${clock(next.progress.at)}` :
@@ -611,8 +627,10 @@ window.createCueCinema = function ({
       ${series(item) ? `<select class="select" id="cinema-season" aria-label="选择季">
         ${seasons.map(n => `<option value="${n}" ${n === season ? "selected" : ""}>${seasonText(n)}</option>`).join("")}
         </select>` : ""}</div>
-      ${series(item) ? `${numberingNote(inSeason)}<div class="cinema-episodes ${season === 0 ? "cinema-specials" : ""}" role="group" aria-label="${seasonText(season)}选集">
-        ${inSeason.map(f =>
+      ${series(item) ? `${numberingNote(inSeason,missing)}<div class="cinema-episodes ${season === 0 ? "cinema-specials" : ""}" role="group" aria-label="${seasonText(season)}选集">
+        ${cueDiscovery.episodeList(inSeason,missing).map(f => f.missing ?
+          `<button type="button" data-wall="gap" data-value="${f.episode}" class="ghost btn-sm cinema-gap"
+            aria-label="第 ${f.episode} 集，去 Telegram 补集">第 ${f.episode} 集 · 补集</button>` :
           `<button type="button" data-wall="play" data-value="${esc(f.fid)}" class="ghost btn-sm ${f.progress ? "seen" : ""}"
             title="${esc(f.name)}">${esc(episodeText(f))}${editions.get(episodeId(f)) > 1 ? `<small aria-label="${editions.get(episodeId(f))} 个版本">×${editions.get(episodeId(f))}</small>` : ""}${f.progress?.done ? " ✓" : f.progress?.at ? ` · ${clock(f.progress.at)}` : ""}</button>`
         ).join("")}</div>` : ""}
@@ -969,6 +987,9 @@ window.createCueCinema = function ({
     const {item,prev,trail,form} = page;
     switch (action) {
       case "back": back(); break;
+      case "return-shelf": close(); break;
+      case "gap": findGap(item,page.season,Number(value),page); break;
+      case "also-search": findChannel(page.query.trim()); break;
       case "tab": list(page.query,value); break;
       case "open": void open(value,page); break;
       case "fix": void open(value,page,true); break;
@@ -1033,8 +1054,14 @@ window.createCueCinema = function ({
 
   const shelves = window.createCueShelves({
     stage,visible,data:()=>data,empty,esc,api,poster,makeFallbackPoster,scale,play,open,
-    findChannel,episodeId,orderedEpisodes,episodeText,seasonText,clock,tags:editTags,
+    findChannel,findGap,episodeId,orderedEpisodes,episodeText,seasonText,clock,tags:editTags,
   });
   const stageLabel = () => (deck.collection()?.title || deck.labels[deck.category()])+"海报横向浏览";
-  return {shelves,load,find,includeFolder,openCard,prepare,position:deck.index,focus:deck.focus,deck:() => cards, label, tone, filters, updateFilters, stageLabel, empty, list, open, stop, back, manage, authChanged};
+  function search(term) {
+    if (!data) return null;
+    if (!matching(term).length) return false;
+    list(term);
+    return true;
+  }
+  return {shelves,load,find,search,includeFolder,openCard,prepare,position:deck.index,focus:deck.focus,deck:() => cards, label, tone, filters, updateFilters, stageLabel, empty, list, open, stop, back, manage, authChanged};
 };

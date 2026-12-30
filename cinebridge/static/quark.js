@@ -1,6 +1,6 @@
 "use strict";
 // Local Quark drawer. Never send its queries, links or filenames to the public search gateway.
-window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, mount, active, authChanged, showLibrary, includeFolder }) {
+window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, mount, active, authChanged, showLibrary, includeFolder, episodeReady, close }) {
   const HOME = { folder: "0", name: "全部文件" };
   const paths = {
     cloud: "M6.5 18a4.5 4.5 0 1 1 .2-9A6 6 0 0 1 18 10a4 4 0 0 1 0 8Z",
@@ -34,16 +34,18 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
     q = null;
   }
 
-  function open({ query = "", link = "", channel = false, address = "" } = {}) {
+  function open({ query = "", link = "", channel = false, address = "", telegram = null,
+      gap = null, returnSeries = null, fallback = false } = {}) {
     stop();
     q = {
       controller: new AbortController(), timer: null, auth: null, qr: null, busy: "", error: "",
       trail: [HOME], parents: [], page: 1, listing: null, filter: "all", query:channel ? "" : query, view: link ? "share" : channel ? "channel" : "files",
+      gap, returnSeries, fallback, fill:null, targets:null, seasonTicket:"", manual:false,
       link, passcode: "", share: null, chosen: new Set(), preview: null, prompt: "", progress: "",
     };
     const owner = q;
     q.feed = window.createQuarkChannel({
-      query:channel ? query : "", address, root, post, run, draw, esc, button,
+      query:channel ? query : "", address, telegram, gap, root, post, run, draw, esc, button,
       current:() => q === owner && q.view === "channel" && active() && !q.busy,
       remove:name => api("/api/quark/channel/" + encodeURIComponent(name), {method:"DELETE",signal:q.controller.signal}),
       preview:source => {
@@ -60,6 +62,12 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
   }
 
   function header() {
+    if (q.gap) return `<div class="drawer-head q-head q-gap-head">
+      ${button("return-series","‹ 返回选集","drawer-back-btn")}
+      <h2 class="drawer-title" id="drawer-title"><span dir="auto">补集 · ${esc(q.gap.title)}</span>
+        <small class="num">${esc(q.gap.code)}</small></h2>
+      <button type="button" class="icon-close" data-action="close-drawer" aria-label="关闭补集">×</button>
+    </div>`;
     const connected = q.auth?.connected;
     return `<div class="drawer-head q-head">
       <div class="drawer-head-left">
@@ -87,10 +95,10 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
     </div>`;
     else if (q.preview) body = previewHtml();
     else if (q.view === "channel") body = q.feed.html();
-    else if (q.view === "share") body = (q.source ? `<div class="sheet-filter-top q-tg-return">
+    else if (q.view === "share") body = (q.source || q.gap ? `<div class="sheet-filter-top q-tg-return">
       ${button("tg-return", "‹ 返回频道", "drawer-back-btn")}
-      <span class="drawer-sub" dir="auto">${esc(q.source.title)}</span>
-      <a class="text-link muted" href="${esc(q.source.url)}" target="_blank" rel="noreferrer noopener">原帖 ↗</a>
+      <span class="drawer-sub" dir="auto">${esc(q.source?.title || "夸克分享")}</span>
+      ${q.source ? `<a class="text-link muted" href="${esc(q.source.url)}" target="_blank" rel="noreferrer noopener">原帖 ↗</a>` : ""}
     </div>` : "") + shareHtml();
     else body = filesHtml();
     q.playback?.abort();
@@ -146,7 +154,9 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
         q.listing = q.share = q.preview = null;
         q.query = q.link = q.passcode = q.prompt = "";
         q.progress = "";
-        q.picking = null;
+        q.picking = q.targets = q.fill = null;
+        q.seasonTicket = "";
+        q.manual = false;
       }
       q.error = err.isHttpError ? err.message : "连接中断，请稍后重试";
       draw();
@@ -157,13 +167,40 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
     return run("正在读取连接状态…", () => api("/api/quark/status", { signal: q.controller.signal }), auth => {
       q.auth = auth;
       if (!auth.connected) return draw();
-      q.trail = auth.home.folder === "0" ? [HOME] : [HOME, auth.home];
+      if (q.gap) resolveDestination();
+      else q.trail = auth.home.folder === "0" ? [HOME] : [HOME, auth.home];
       if (auth.pending) q.progress = "pending";
       if (q.view === "channel") return q.feed.load();
       if (q.view === "share") {
         draw();
         if (auth.pending) check(5);
       } else loadFiles();
+    });
+  }
+
+  function useTarget(index) {
+    const path = q.targets?.paths[index];
+    if (!path?.length) return;
+    q.trail = [HOME, ...path];
+    q.seasonTicket = q.targets.ticket;
+    q.manual = false;
+  }
+
+  // Resolve the destination in parallel with channel search, without creating any folders.
+  function resolveDestination() {
+    const owner = q;
+    q.targetPromise = post("library/destination", q.gap.spec).then(targets => {
+      if (q !== owner || q.manual) return;
+      q.targets = targets;
+      if (targets.automatic && !q.picking) useTarget(0);
+    }).catch(err => {
+      if (q === owner) q.destError = err.isHttpError ? err.message : "未能读取季目录";
+    }).finally(() => {
+      if (owner === q && !q.busy && q.view === "share") {
+        const node = get("#q-destination");
+        if (node) node.outerHTML = destinationHtml();
+        updateSelection();
+      }
     });
   }
 
@@ -234,18 +271,34 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
     }
   }
 
+  function searchChannels(message) {
+    const query = q.query;
+    q.query = "";
+    q.view = "channel";
+    q.feed.fallbackTo(query, message);
+  }
+
   function loadFiles(page = 1, scroll = 0, reuse = true) {
     q.page = page;
     q.prompt = "";
     q.preview = q.listing = null;
     q.view = "files";
-    run(q.query ? "正在搜索夸克网盘…" : "正在读取目录…",
-      () => post("files", { folder: current().folder, page, query: q.query, reuse }),
-      listing => {
-        q.listing = listing;
-        draw();
-        if (scroll) get(".drawer-body").scrollTop = scroll;
-      });
+    const fallback = q.fallback && q.query && page === 1;
+    q.fallback = false;
+    run(q.query ? "正在搜索夸克网盘…" : "正在读取目录…", async () => {
+      try {
+        return await post("files", { folder: current().folder, page, query: q.query, reuse });
+      } catch (err) {
+        if (!fallback || err.status === 401 || err.name === "AbortError") throw err;
+        return null;
+      }
+    }, listing => {
+      if (!listing) return searchChannels("夸克暂时无法查询，已搜索 Telegram 频道");
+      if (fallback && !listing.items.length) return searchChannels("夸克中没有找到，已搜索 Telegram 频道");
+      q.listing = listing;
+      draw();
+      if (scroll) get(".drawer-body").scrollTop = scroll;
+    });
   }
 
   function metadata(f) {
@@ -269,13 +322,21 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
 
   function row(f, index, share = false) {
     const folder = f.kind === "folder";
+    const hint = share && q.gap && ({
+      exact:"季集号匹配", number:"仅集号匹配", unknown:"需核对", different:"其他季集",
+      season:"目标季", "other-season":"其他季", blocked:"不可选",
+    })[f.match];
+    const badge = hint ? `<span class="badge ${f.match==="exact" ? "ok" : ""}">${hint}</span>` : "";
     const label = `<span class="q-type q-${esc(f.kind)}">${icon(f.kind)}</span>
       <span class="row-main"><span class="row-title" dir="auto">${esc(f.name)}</span>${metadata(f)}</span>`;
-    return `<li>
-      ${share ? `<label class="q-file">${label}<input type="checkbox" value="${esc(f.fid)}"
-         data-q-select aria-label="选择 ${esc(f.name)}" ${q.chosen.has(f.fid) ? "checked" : ""}></label>`
-        : button("item", label + (folder ? icon("arrow") : `<span class="badge">${esc(titles[f.kind])}</span>`),
-          "q-file", `data-index="${index}"`)}
+    if (!share) return `<li>${button("item", label + (folder ? icon("arrow") : `<span class="badge">${esc(titles[f.kind])}</span>`),
+      "q-file", `data-index="${index}"`)}</li>`;
+    if (folder && q.gap) return `<li>${button("share-open",label + badge + icon("arrow"),"q-file",`data-index="${index}"`)}</li>`;
+    const blocked = q.gap && !["exact","number","unknown"].includes(f.match);
+    return `<li class="q-share-file">
+      <label class="q-file${blocked?" q-disabled":""}">${label}${badge}<input type="checkbox" value="${esc(f.fid)}"
+         data-q-select aria-label="选择 ${esc(f.name)}" ${blocked?"disabled":""} ${q.chosen.has(f.fid) ? "checked" : ""}></label>
+      ${folder ? button("share-open","打开 ›","text-link",`data-index="${index}"`) : ""}
     </li>`;
   }
 
@@ -316,6 +377,7 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
             button("filter", label, q.filter === type ? "active" : "", `data-filter="${type}" aria-pressed="${q.filter === type}"`)).join("")}
         </div>
       </div>
+      ${q.query && !q.picking ? button("search-channel","在 Telegram 频道查找 ›","text-link q-lookup") : ""}
       ${!q.query && list ? `<div class="sheet-filter-top q-tools">
         <div class="q-line">
           ${previous || q.trail.length > 1 ? button("up", previous?.query ? "‹ 返回搜索" : "‹ 上一级", "drawer-back-btn") : ""}
@@ -329,7 +391,7 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
       </div>` : ""}
       ${q.picking ? `<div class="sheet-filter-top q-dest">
         ${button("cancel", "取消选择", "text-link muted")}
-        ${button("picked", "保存到此目录", "primary btn-sm", (!list || q.query) ? "disabled" : "")}
+        ${button("picked", "保存到此目录", "primary btn-sm", (!list || q.query || (q.gap && current().folder==="0")) ? "disabled" : "")}
       </div>` : ""}
       ${q.prompt === "folder" ? `<form class="q-line" id="q-create">
         <input class="input" id="q-folder" placeholder="文件夹名称" aria-label="文件夹名称" maxlength="255" required>
@@ -394,36 +456,81 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
     }, data => { q.preview = data; draw(); });
   }
 
-  function shareHtml() {
-    const target = q.trail.map(x => x.name).join(" / ");
+  function destinationHtml() {
+    const resolved = !q.gap || q.manual || q.seasonTicket;
+    const target = resolved ? q.trail.map(x => x.name).join(" / ") :
+      q.destError || (q.targets ? "请选择本季的保存目录" : "正在查找对应的季目录…");
+    const candidates = q.gap && !resolved && q.targets?.paths || [];
+    return `<div id="q-destination">
+      <div class="sheet-filter-top q-dest"><span class="q-line">${icon("folder")}
+        <span>保存到</span><strong dir="auto">${esc(target)}</strong></span>
+        ${button("pick", resolved ? "更改目录" : "选择目录", "text-link")}</div>
+      ${candidates.map((parts,index) => button("use-target",esc(parts.map(p=>p.name).join(" / ")),
+        "text-link q-target",`data-index="${index}"`)).join("")}
+    </div>`;
+  }
+
+  function selection() {
+    return q.share?.items.filter(f=>q.chosen.has(f.fid)) || [];
+  }
+  function readyToSave() {
+    if (!q.gap) return Boolean(q.chosen.size);
+    return (q.manual || q.seasonTicket) && current().folder!=="0" &&
+      selection().filter(f=>f.kind==="video").length === 1;
+  }
+  function selectionLabel() {
+    return q.gap ? "核对并转存" : `转存所选（${q.chosen.size}）`;
+  }
+  function updateSelection() {
+    const proceed = get('[data-q="confirm"]');
+    if (!proceed) return;
+    proceed.disabled = !readyToSave();
+    proceed.textContent = selectionLabel();
+    const all = get('[data-q="all"]');
+    if (all) all.textContent = q.chosen.size === q.share.items.length ? "取消全选" : "全选本页";
+  }
+
+  function taskHtml() {
     const task = q.progress;
-    if (task) {
-      const messages = {
-        pending: ["正在转存", "文件由夸克在云端处理，可以稍后再查看进度。"],
-        completed: ["转存完成", "请在我的文件中查看已保存的内容。"],
-        failed: ["转存未完成", "请检查分享权限及网盘剩余空间。"],
-        idle: ["没有进行中的任务", "请在夸克网盘中确认文件是否已保存。"],
-        uncertain: ["未能确认转存结果", "请先检查目标目录，避免重复转存。"],
-      };
-      const [title, note] = messages[task];
-      return `<div class="q-center"><div class="q-hero">${icon("cloud")}</div><h3>${title}</h3>
-        <p class="help">${note}</p><div class="btn-row">
-          ${task === "completed" ? button("update-library","更新影视库","secondary btn-sm") : ""}
-          ${task === "pending" ? button("check", "刷新进度", "secondary btn-sm") : button("another", "转存其他分享")}
-          ${button("files", "查看我的文件", "primary btn-sm")}</div></div>`;
-    }
+    const activeGap = q.gap && q.fill && ["uid","season","episode"].every(k=>q.fill.gap[k]===q.gap.spec[k]);
+    const indexing = ["scanning","indexing"].includes(q.fill?.state);
+    const messages = {
+      pending: indexing ? ["正在更新影视库", "已转存，正在核对季目录中的新文件。可关闭此页，Cue 会在后台继续。"]
+        : ["正在转存", "夸克正在云端处理，可以稍后再查看进度。"],
+      completed: q.fill ? ["影视库已更新", activeGap ? `${esc(q.gap.title)} · ${esc(q.gap.code)} 已入库。` : "已补齐这一集。"]
+        : ["转存完成", "请在我的文件中查看已保存的内容。"],
+      unverified: ["已转存，入库待核对", "暂未识别出新视频，请检查目标目录和文件名，避免重复转存。"],
+      failed: ["转存未完成", "请检查分享权限及网盘剩余空间。"],
+      idle: ["没有进行中的任务", "请在夸克网盘中确认文件是否已保存。"],
+      uncertain: ["未能确认转存结果", "请先检查目标目录，避免重复转存。"],
+    };
+    const [title, note] = messages[task] || messages.uncertain;
+    const update = (task==="completed" && !q.fill) || task==="unverified";
+    return `<div class="q-center" role="status"><div class="q-hero">${icon("cloud")}</div><h3>${title}</h3>
+      <p class="help">${note}</p><div class="btn-row">
+        ${update ? button("update-library","更新影视库","secondary btn-sm") : ""}
+        ${task==="pending" ? button("check","刷新进度","secondary btn-sm")
+          : !q.gap ? button("another","转存其他分享") : ""}
+        ${q.gap ? button("return-series",activeGap && task==="completed"?"查看这一集":"回到剧集","primary btn-sm")
+          : button("files","查看我的文件","primary btn-sm")}</div></div>`;
+  }
+
+  function shareHtml() {
+    if (q.progress) return taskHtml();
     const selected = q.chosen.size;
-    const dest = `<div class="sheet-filter-top q-dest"><span class="q-line">${icon("folder")}
-      <span>保存到</span><strong dir="auto">${esc(target)}</strong></span>
-      ${button("pick", "更改目录", "text-link")}</div>`;
+    const dest = destinationHtml();
     if (q.prompt === "save") {
-      return `<div class="q-confirm"><h3>确认转存 ${selected} 项？</h3>
-        <ul class="q-chosen">${q.share.items.filter(f => q.chosen.has(f.fid)).map(f =>
+      const files = selection();
+      const review = q.gap && (q.source?.related || files.some(f=>f.match!=="exact"));
+      return `<div class="q-confirm"><h3>${q.gap ? `确认补齐 ${esc(q.gap.title)} · ${esc(q.gap.code)}？` : `确认转存 ${selected} 项？`}</h3>
+        <ul class="q-chosen">${files.map(f =>
           `<li>${icon(f.kind)}<span dir="auto">${esc(f.name)}</span></li>`).join("")}</ul>
-        ${q.share.items.some(f => q.chosen.has(f.fid) && f.kind === "folder") ?
+        ${files.some(f => f.kind === "folder") ?
           '<p class="help">所选文件夹会连同其中的内容一起保存。</p>' : ""}
         ${dest}
-        <div class="btn-row">${button("cancel", "返回选择")}${button("save", "确认转存", "primary btn-sm")}</div>
+        ${review ? `<label class="q-review"><input type="checkbox" id="q-reviewed">我已核对剧名和集号，所选文件是 ${esc(q.gap.title)} · ${esc(q.gap.code)}</label>` : ""}
+        ${q.gap ? '<p class="help">确认后仅保存所选文件，成功后自动更新影视库。</p>' : ""}
+        <div class="btn-row">${button("cancel", "返回选择")}${button("save", "确认转存", "primary btn-sm",review || !readyToSave()?"disabled":"")}</div>
       </div>`;
     }
     if (!q.share) return `<form class="q-share stack" id="q-preview" autocomplete="off">
@@ -434,12 +541,19 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
          <button type="submit" class="primary">预览分享</button></div>${dest}
       <p class="help">仅预览分享内容，确认后才会转存。磁力片源可在搜索结果中选择「下载到」。</p>
     </form>`;
+    const trail = q.share.trail;
+    const absent = q.gap && cueDiscovery.episodeStatus(q.share)==="absent";
     return `<div class="q-select">${dest}
-        <div class="sheet-filter-top">
+        ${trail.length ? `<div class="q-line q-shared-trail">${button("share-up","‹ 上一级","drawer-back-btn")}
+          <span class="drawer-sub" dir="auto">${esc(trail.map(v=>v.name).join(" / "))}</span></div>` : ""}
+        ${absent ? `<div class="sheet-filter-top q-absent">
+          <span>此目录未找到 ${esc(q.gap.code)}，可查看其他版本。</span>
+          ${button("tg-return","换一条分享","ghost btn-sm")}</div>` : `<div class="sheet-filter-top">
           <div class="q-line">${q.source ? "" : button("edit", "‹ 更换链接", "drawer-back-btn")}
-            ${button("all", selected === q.share.items.length ? "取消全选" : "全选本页", "text-link")}</div>
-          ${button("confirm", `转存所选（${selected}）`, "primary btn-sm", !selected ? "disabled" : "")}
-        </div>
+            ${q.gap ? '<span class="drawer-sub">选择 1 个视频，可附带字幕</span>' :
+              button("all", selected === q.share.items.length ? "取消全选" : "全选本页", "text-link")}</div>
+          ${button("confirm", selectionLabel(), "primary btn-sm", readyToSave() ? "" : "disabled")}
+        </div>`}
       </div>
       ${q.share.items.length ? `<ul class="row-list q-list">${q.share.items.map((f, i) => row(f, i, true)).join("")}</ul>` :
         '<div class="empty-row">此分享没有可转存的文件</div>'}
@@ -447,11 +561,41 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
       ${pages(q.share, true)}`;
   }
 
-  function previewShare(page = 1) {
-    q.chosen.clear();
-    q.share = null;
-    run("正在读取分享…", () => post("share/preview", { link:q.link, channel_ref:q.source?.ref || "", passcode:q.passcode, page }),
-        data => { q.share = data; draw(); });
+  function previewShare(folder = null, page = 1, descend = true) {
+    const owner = q;
+    const previous = q.share;
+    run("正在读取分享…", async () => {
+      let data = await (folder === null ? post("share/preview", {
+        link:q.link, channel_ref:q.source?.ref || "", passcode:q.passcode, page, gap:q.gap?.spec,
+      }) : post("share/browse", {id:previous.id, folder, page}));
+      while (owner===q && q.gap && descend) {
+        const next = cueDiscovery.nextFolder(data);
+        if (!next) break;
+        try {
+          data = await post("share/browse",{id:data.id,folder:next.fid});
+        } catch (err) {
+          if (owner!==q || err.status===401 || err.name==="AbortError") throw err;
+          q.error = "未能自动打开子目录，请手动选择";
+          break;
+        }
+      }
+      return data;
+    }, data => {
+      q.chosen.clear();
+      if (q.gap) {
+        data.items = cueDiscovery.rankedFiles(data.items);
+        q.feed.noteEpisode(q.source?.ref,cueDiscovery.episodeStatus(data));
+        const videos = data.items.filter(f=>f.kind==="video" && f.match==="exact");
+        if (!q.source?.related && videos.length===1 && !data.has_more && page===1) q.chosen.add(videos[0].fid);
+      }
+      q.share = data;
+      draw();
+    });
+  }
+
+  function returnToEpisodes() {
+    if (q.returnSeries) q.returnSeries();
+    else close();
   }
 
   async function check(remaining = 0) {
@@ -460,9 +604,11 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
     clearTimeout(q.timer);
     q.checking = true;
     try {
-      const data = await post("share/status");
+      const data = await post("share/status",{job:q.fill?.id || ""});
       if (owner !== q) return;
       q.progress = data.status;
+      q.fill = data.fill || null;
+      if (q.fill && data.status==="completed") void episodeReady();
       if (q.view !== "share") {
         if (data.status === "completed") showToast("夸克转存完成");
         if (data.status === "failed") showToast("转存未完成，请在夸克中查看");
@@ -483,14 +629,37 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
 
   function save() {
     const body = { id: q.share.id, folder: current().folder, fids: [...q.chosen] };
-    q.prompt = q.link = q.passcode = "";
-    q.share = null;
-    q.chosen.clear();
+    if (!readyToSave() || q.prompt !== "save") return;
+    if (q.gap) {
+      body.season_ticket = q.seasonTicket;
+      body.manual_path = q.manual ? q.trail.slice(1).map(x=>x.name).join(" / ") : "";
+      body.reviewed = Boolean(get("#q-reviewed")?.checked);
+      if ((q.source?.related || selection().some(f=>f.match!=="exact")) && !body.reviewed) return;
+    }
+    const owner = q;
+    q.prompt = "";
     q.progress = "uncertain";
-    run("正在提交转存任务…", () => post("share/save", body), data => {
+    run("正在提交转存任务…", async () => {
+      try {
+        const result = await post("share/save",body);
+        if (result.fill) void episodeReady();
+        return result;
+      } catch (err) {
+        if (owner===q && err.status===409) {
+          // Preflight rejected this selection before submitting anything to Quark.
+          q.progress = "";
+          if (q.gap && !q.manual && q.seasonTicket) resolveDestination();
+        } else if (owner.gap) void episodeReady();
+        throw err;
+      }
+    }, data => {
+      q.link = q.passcode = "";
+      q.share = null;
+      q.chosen.clear();
       q.progress = data.status;
+      q.fill = data.fill || null;
       draw();
-      if (data.status === "pending") q.timer = setTimeout(() => check(12), 1200);
+      if (data.status === "pending") q.timer = setTimeout(() => check(data.fill ? 120 : 12), 1200);
     });
   }
 
@@ -507,10 +676,18 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
   function back() {
     if (!q || q.busy) return false;
     const scroll = q.preview?.scroll;
-    if (q.view === "channel") return q.feed.back();
+    if (q.view === "channel") {
+      if (q.feed.back()) return true;
+      if (q.returnSeries) { returnToEpisodes(); return true; }
+      return false;
+    }
     if (q.prompt) q.prompt = "";
     else if (q.preview) q.preview = null;
-    else if (q.view === "share" && q.source) { feed(true); return true; }
+    else if (q.view === "share" && q.share?.trail.length) {
+      previewShare(q.share.trail.at(-2)?.folder || "0",1,false);
+      return true;
+    }
+    else if (q.view === "share" && (q.source || q.gap)) { feed(true); return true; }
     else if (q.view === "share" && q.share) { q.share = null; q.chosen.clear(); }
     else if (q.picking) { cancelPick(); }
     else if (q.view === "files" && (q.query || q.parents.length || q.trail.length > 1)) {
@@ -534,13 +711,20 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
     if (!q || !active()) return;
     if (e.target.id === "q-link") q.link = e.target.value;
     if (e.target.id === "q-code") q.passcode = e.target.value;
+    if (e.target.id==="q-reviewed") {
+      get('[data-q="save"]').disabled = !e.target.checked || !readyToSave();
+      return;
+    }
     if (!e.target.matches("[data-q-select]")) return;
+    if (q.gap && e.target.checked && q.share.items.some(f=>f.fid===e.target.value && f.kind==="video")) {
+      for (const file of selection()) if (file.kind==="video") q.chosen.delete(file.fid);
+      for (const other of root.querySelectorAll("[data-q-select]:checked")) {
+        if (other!==e.target && !q.chosen.has(other.value)) other.checked=false;
+      }
+    }
     if (e.target.checked) q.chosen.add(e.target.value);
     else q.chosen.delete(e.target.value);
-    const proceed = get('[data-q="confirm"]');
-    proceed.disabled = !q.chosen.size;
-    proceed.textContent = `转存所选（${q.chosen.size}）`;
-    get('[data-q="all"]').textContent = q.chosen.size === q.share.items.length ? "取消全选" : "全选本页";
+    updateSelection();
   });
 
   root.addEventListener("change", e => {
@@ -554,7 +738,7 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
     if (e.target.id.startsWith("q-tg-")) return q.feed.submit(e.target.id);
     if (e.target.id === "q-search") {
       const term = get("#q-query").value.trim();
-      if (/pan\.quark\.cn\/s\//i.test(term)) {
+      if (!q.picking && /pan\.quark\.cn\/s\//i.test(term)) {
         q.source = null;
         q.link = term;
         q.view = "share";
@@ -584,7 +768,9 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
 
   root.addEventListener("click", e => {
     const item = e.target.closest("[data-q]");
-    if (!item || !q || !active() || q.busy) return;
+    if (!item || !q || !active()) return;
+    if (item.dataset.q === "return-series") { returnToEpisodes(); return; }
+    if (q.busy) return;
     const index = Number(item.dataset.index);
     q.error = "";
     if (item.dataset.q === "channel" || item.dataset.q === "tg-return") {
@@ -593,6 +779,13 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
     if (item.dataset.q.startsWith("tg-")) return q.feed.handle(item.dataset.q,index,Number(item.dataset.share));
     q.feed.stop();
     switch (item.dataset.q) {
+      case "search-channel": searchChannels(""); return;
+      case "use-target": useTarget(index); break;
+      case "gap-link":
+        q.view = "share"; q.source = q.share = null; q.link = q.passcode = "";
+        if (q.progress==="pending") check(5);
+        else q.progress="";
+        break;
       case "include": includeFolder({...current()}); return;
       case "library": void showLibrary(false); return;
       case "update-library": void showLibrary(true); return;
@@ -638,17 +831,26 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
       case "pick":
         q.picking = { trail: q.trail, parents: q.parents, query: q.query, filter: q.filter };
         q.parents = []; q.query = ""; q.filter = "all"; loadFiles(); return;
-      case "picked": q.picking = null; q.view = "share"; break;
-      case "share-next": previewShare(q.share.page + 1); return;
-      case "share-prev": previewShare(q.share.page - 1); return;
+      case "picked":
+        if (q.gap) {
+          if (current().folder==="0") return;
+          q.manual=true;
+          q.seasonTicket="";
+        }
+        q.picking = null; q.view = "share"; break;
+      case "share-open": previewShare(q.share.items[index].fid); return;
+      case "share-up": previewShare(q.share.trail.at(-2)?.folder || "0",1,false); return;
+      case "share-next": case "share-prev":
+        previewShare(q.share.trail.at(-1)?.folder || "0",q.share.page+(item.dataset.q==="share-next"?1:-1),false);
+        return;
       case "all":
         if (q.chosen.size === q.share.items.length) q.chosen.clear();
         else q.chosen = new Set(q.share.items.map(f => f.fid));
         break;
       case "edit": q.share = null; q.chosen.clear(); break;
-      case "confirm": q.prompt = "save"; break;
+      case "confirm": if (readyToSave()) q.prompt = "save"; break;
       case "save": save(); return;
-      case "another": q.source = null; q.progress = ""; break;
+      case "another": q.source = q.fill = q.share = null; q.chosen.clear(); q.progress = q.link = q.passcode = ""; break;
       case "check": check(5); return;
       default: return;
     }
