@@ -16,7 +16,7 @@ from . import quark, quark_batch, quark_fill, quark_stream
 from .core import parse_host_header
 from .quark_channel import Channels, mount_channel
 from .quark_cinema import Cinema
-from .quark_episode import Gap, Repair, destinations, requested_gaps, requested_item, share_match
+from .quark_episode import Gap, Repair, destinations, requested_gaps, requested_item
 from .quark_targets import mount_targets
 from .quark_wall_routes import mount_wall
 
@@ -363,8 +363,10 @@ def attach_quark(app, store, guard_demo):
 
     def page_ticket(listing, private, trail, gap):
         if gap:
+            item = requested_item(library.cinema, gap)
+            names = [r["name"] for r in trail]
             for row in listing["items"]:
-                row["match"] = share_match(row, [r["name"] for r in trail], gap)
+                row["match"] = quark_batch.single_match(item, row, names, gap)
             private["gap"] = gap.model_dump()
         private["page"] = listing["page"]
         private["more"] = listing["has_more"]

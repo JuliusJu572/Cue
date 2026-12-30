@@ -95,7 +95,8 @@ window.createCueShelves = function ({
     const resume = next && button("episode",icons.play+esc(dots([
       next.progress?.at ? "继续播放" : last && last!==next ? "播放下一集" : "播放",
       seasonText(next.season),episodeText(next)])),next.fid,"primary btn-sm");
-    const cover = item.seasonInfo?.[pick]?.art;
+    const info = item.seasonInfo?.[pick];
+    const cover = info?.landscape && seasons.length===1 && item.art ? item.art : info?.art;
     const seasonItem = cover ? {...item,art:cover} : item;
     const fullRating = cueSeasons.rating(item);
     const localRating = pick>0 ? cueSeasons.rating(item,pick) : "";

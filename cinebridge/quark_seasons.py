@@ -167,7 +167,18 @@ def fetch(hit, numbers, old, active):
     network = show.get("network") or show.get("webChannel") or {}
     country = (network.get("country") or {}).get("code") or ""
     region = country if re.fullmatch("[A-Z]{2}", country) else ""
-    return {"tvmaze": maze_id, "numbers": numbers, "entries": rows, "region": region}
+    # Only the show's own aggregate can back up a missing IMDb score.
+    aggregate = show.get("rating")
+    rating = str(aggregate.get("average") or "") if isinstance(aggregate, dict) else ""
+    if not re.fullmatch(r"[0-9](?:\.[0-9])?|10(?:\.0)?", rating) or float(rating) <= 0:
+        rating = ""
+    return {
+        "tvmaze": maze_id,
+        "tvmazeRating": rating,
+        "numbers": numbers,
+        "entries": rows,
+        "region": region,
+    }
 
 
 def _suffix(n):
@@ -319,6 +330,7 @@ class SeasonCatalog:
             item = cinema._view(uid)
             cached = item.get("seasonInfo", {})
             entries = cached.get("entries", {})
+            no_aggregate = not item.get("extra", {}).get("rating") and not cached.get("tvmazeRating")
             missing = any(
                 not v.get("art") or not (v.get("rating") or v.get("rtRating")) for v in entries.values()
             )
@@ -326,21 +338,33 @@ class SeasonCatalog:
                 retry
                 and cinema._data["online"]
                 and cached
-                and (not entries or missing)
+                and (not entries or missing or no_aggregate)
                 and uid not in self.jobs
             ):
                 if time.time() - cached.get("checked", 0) < 60:
                     raise ValueError("刚刚匹配过分季资料，请稍后再试")
                 cached["until"] = 0
             if cinema._data["online"] and due(item) and uid not in self.jobs and len(self.jobs) < 4:
-                args = (uid, cinema.library.epoch, item["match"], _numbers(item), item.get("seasonInfo", {}))
+                if retry and no_aggregate:
+                    cached = {**cached, "listed": 0}
+                args = (uid, cinema.library.epoch, item["match"], _numbers(item), cached)
                 worker = threading.Thread(target=self._run, args=args, name="cue-season-info", daemon=True)
                 self.jobs[uid] = worker
                 worker.start()
             detail = cinema.item(uid)
             return {
                 k: detail[k]
-                for k in ("id", "subject", "tvmaze", "seasonInfo", "seasonsDue", "seasonsBusy", "gaps")
+                for k in (
+                    "id",
+                    "subject",
+                    "rating",
+                    "ratingSource",
+                    "tvmaze",
+                    "seasonInfo",
+                    "seasonsDue",
+                    "seasonsBusy",
+                    "gaps",
+                )
             }
 
     def _run(self, uid, epoch, hit, numbers, old):

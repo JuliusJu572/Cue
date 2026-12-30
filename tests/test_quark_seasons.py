@@ -264,3 +264,41 @@ def test_abandon_pending_season_request_after_correction(pair, monkeypatch):
     worker.join(2)
     assert not worker.is_alive()
     assert not wall.item(uid)["tvmaze"] and not wall.item(uid)["seasonInfo"]
+
+
+def test_show_rating_fallback_keeps_its_source_and_never_uses_episodes(pair, monkeypatch):
+    c, wall, uid, _ = fixture(pair, monkeypatch)
+    data = tv()
+    data["rating"] = {"average": 6.7}
+    monkeypatch.setattr(sources, "_get", lambda url: {"id": 25} if "lookup" in url else data)
+    item = wall.items[uid]
+    item["extra"]["rating"] = ""
+    with wall.lock:
+        wall.seasons.load(uid)
+        worker = wall.seasons.jobs[uid]
+    worker.join(4)
+    assert not worker.is_alive()
+    path = BASE + "/item/" + uid
+    d = c.post(path + "/seasons", json={}).json()
+    assert d["rating"] == "6.7" and d["ratingSource"] == "TVmaze"
+    assert d["seasonInfo"]["1"]["rating"] == "8.1"
+    assert wall.wall()["items"][0]["rating"] == "6.7"
+    item["extra"]["rating"] = "8.2"
+    primary = c.get(path).json()
+    assert primary["rating"] == "8.2" and primary["ratingSource"] == "IMDb"
+    for invalid in ({"average": "72"}, {"average": 0}, None, "unknown"):
+        data["rating"] = invalid
+        assert seasons.fetch(HIT, [1], {}, lambda: True)["tvmazeRating"] == ""
+
+
+def test_named_limited_series_is_a_season_only_on_its_validated_first_season_page():
+    doc = BeautifulSoup(
+        '<tile-season href="/tv/postcards/s01"><span slot="air-date">Apr 2019</span>'
+        '<span slot="title">Limited Series</span></tile-season>',
+        "html.parser",
+    )
+    identify = reviews._season_path
+    assert identify(doc, "/tv/postcards", 1, {"year": 2019}) == ("/tv/postcards/s01", "limitedseries")
+    assert not identify(doc, "/tv/postcards", 2, {"year": 2019})
+    assert not identify(doc, "/tv/postcards", 1, {"year": 2022})
+    assert not identify(doc, "/tv/other", 1, {"year": 2019})

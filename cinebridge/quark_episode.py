@@ -76,9 +76,10 @@ def gaps(files, season_info=None):
     for season, numbers in seasons.items():
         start, end = min(numbers), max(numbers)
         if 1 <= season <= 99 and end <= 500:
-            likely = set(range(1 if start <= 3 else start, end))
             if compatible and season not in uncertain:
-                likely.update(entries[str(season)]["aired"])
+                likely = set(entries[str(season)]["aired"])
+            else:
+                likely = set(range(1 if start <= 3 else start, end))
             missing = sorted(likely - numbers)
             if missing:
                 result[str(season)] = missing

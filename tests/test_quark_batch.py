@@ -283,3 +283,67 @@ def test_existing_edition_under_season_blocks_preview_and_stale_confirmation(flo
     last = wait_for_job(c, lib, reply)
     assert last["fill"]["batch"]["results"][0]["state"] == "skipped"
     assert not drive.saves
+
+
+@pytest.mark.parametrize(
+    "name,result",
+    [
+        ("Postcards.UK.S06E02.mkv", None),
+        ("Postcards [UK] S06E02.mkv", None),
+        ("Postcards 英版 S06E02.mkv", None),
+        ("Postcards.US.2011.S06E02.mkv", "exact"),
+        ("Postcards.2016.S06E02.mkv", "exact"),
+        ("Postcards.2004.S06E02.mkv", "review"),
+        ("Postcards 美版 S06E02.mkv", "exact"),
+    ],
+)
+def test_remakes_require_compatible_edition_and_year(name, result):
+    show = dict(
+        title=TITLE,
+        original="Postcards",
+        localTitle=TITLE,
+        seasonRegion="US",
+        year=2011,
+        seasonInfo={"6": {"year": 2016}},
+    )
+    assert quark_batch._confidence(show, [], {"name": name}, 6) == result
+    british = {**show, "seasonRegion": "GB", "original": "Both of Us"}
+    assert quark_batch._edition_matches(british, "Both.of.Us.UK.S01E01")
+    assert not quark_batch._edition_matches(british, "Both.of.Us.US.S01E01")
+
+
+def test_numeric_season_folder_requires_review_and_never_assumes_a_season_from_bare_episode(flow):
+    c, drive, lib, _ = flow
+    uid = series_with_holes(lib.cinema, drive)
+    drive.share["bundle"] = [folder("six", "06"), file("ambiguous", "02.mkv")]
+    drive.share["six"] = [file("two", "02.mp4")]
+    page = post(c, "share/preview", link=SHARE)
+    result = post(c, "share/compare", id=page["id"], uid=uid, season=6)
+    options = result["entries"][0]["options"]
+    assert [(o["name"], o["review"]) for o in options] == [("02.mp4", True)]
+    assert not c.post(BASE + "share/batch", json={"id": result["id"], "picks": picks(result)}).is_success
+    assert not drive.saves
+
+
+def test_official_numbering_skips_unreleased_episodes_inside_a_nonconsecutive_run():
+    present = [{"season": 1, "episode": 1}, {"season": 1, "episode": 4}]
+    assert gaps(present) == {"1": [2, 3]}
+    assert gaps(present, {"entries": {"1": {"aired": [1, 2, 4]}}}) == {"1": [2]}
+
+
+def test_single_episode_preview_checks_editions_even_if_episode_numbers_are_identical(flow):
+    c, drive, lib, gap = flow
+    lib.cinema.items[gap["uid"]]["seasonInfo"] = {"region": "US", "entries": {}}
+    drive.share["0"] = [
+        file("british", TITLE + ".UK.S01E01.mkv"),
+        file("american", TITLE + ".US.S01E01.mkv"),
+        file("unknown", "S01E01.mkv"),
+        file("teaser", TITLE + ".S01E01.Trailer.mkv"),
+    ]
+    page = post(c, "share/preview", link=SHARE, gap=gap)
+    assert [r["match"] for r in page["items"]] == ["blocked", "exact", "unknown", "blocked"]
+    dest = post(c, "library/destination", **gap)
+    body = dict(id=page["id"], folder="myS1", season_ticket=dest["ticket"])
+    for invalid in (dict(fids=["british"], reviewed=True), dict(fids=["unknown"]), dict(fids=["teaser"])):
+        assert not c.post(BASE + "share/save", json=body | invalid).is_success
+    assert not drive.saves

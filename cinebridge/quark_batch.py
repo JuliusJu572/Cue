@@ -17,7 +17,7 @@ from .quark_episode import (
     share_match,
 )
 from .quark_scan import EXTRA
-from .quark_titles import EP, SE, episode_of, key, norm, quality
+from .quark_titles import EP, SE, YEAR, episode_of, key, norm, quality
 
 MAX_GAPS = 200
 MAX_PAGES = 64
@@ -28,6 +28,8 @@ REJECT = re.compile(
     r"(?i)(?:^|[. _\-\[])(?:sample|trailer|extras?|featurette|teaser|bonus|behind.the.scenes)(?:[. _\-\]]|$)"
     r"|预告|花絮|解说|片段|混剪|盘点|吐槽|速看|删减片段|幕后|彩蛋|特辑|抢先看|番外|特别篇|合集版|合并版"
 )
+EDITION = re.compile(r"(?i)(?<![a-z0-9])(?:US|UK)(?![a-z0-9])|[美英]版")
+NUMERIC_SEASON = re.compile(r"0?\d{1,2}")
 LANG = re.compile(r"(?i)(?:\.(?:chs|cht|eng|chi|zh|zh-hans|zh-hant|zh-cn|sc|简中|繁中|简英|双语|en|cn))+$")
 
 
@@ -48,29 +50,48 @@ class Confirm(BaseModel):
     picks: list[Pick] = Field(min_length=1, max_length=PAGE_SIZE)
 
 
+def _titles(item):
+    return (item["title"], item["original"], item["localTitle"], *item.get("aliases", []))
+
+
 def _name_matches(item, name):
     text = key(name)
-    titles = (item["title"], item["original"], item["localTitle"], *item.get("aliases", []))
-    return any(len(term := key(title)) >= 2 and term in text for title in titles if title)
+    return any(len(term := key(title)) >= 2 and term in text for title in _titles(item) if title)
+
+
+def _edition_matches(item, label):
+    # A country abbreviation may be part of a title ("The Last of Us").
+    # Remove the verified titles before comparing explicit US/UK tags.
+    region = item.get("seasonRegion")
+    if region not in ("US", "GB") or not EDITION.search(label):
+        return True
+    for title in _titles(item):
+        if title and EDITION.search(title):
+            words = re.findall(r"[^\W_]+", title)
+            if words:
+                label = re.sub(r"[\W_]+".join(words), " ", label, flags=re.I)
+    return all((tag.upper() in ("US", "美版")) == (region == "US") for tag in EDITION.findall(label))
+
+
+def _numeric_parent(names, season):
+    return len(names) > 1 and any(NUMERIC_SEASON.fullmatch(p) and int(p) == season for p in names[1:])
 
 
 def _confidence(item, names, row, season):
     """Unknown names are opt-in. A clearly contradictory edition cannot be auto-selected."""
-    label = " / ".join([*names, row["name"]])
-    if REJECT.search(label):
+    label = norm(" / ".join([*names, row["name"]]))
+    if REJECT.search(label) or not _edition_matches(item, label):
         return None
+    if EDITION.search(label) and item.get("seasonRegion") not in ("US", "GB"):
+        return "review"
     if not _name_matches(item, label):
         return "review"
-    edition = re.search(r"(?i)(?:[（(\[]\s*(US|UK|英版|美版)\s*[）)\]]|([英美]版))", label)
-    region = item.get("seasonRegion")
-    if edition and region in ("US", "GB"):
-        tag = (edition[1] or edition[2]).upper()
-        if (tag in ("美版", "US")) != (region == "US"):
-            return None
-    for year in re.findall(r"[（(\[]((?:19|20)\d{2})[)）\]]", label):
-        valid = {item["year"], item["seasonInfo"].get(str(season), {}).get("year")}
-        if item["year"] and int(year) not in valid:
-            return "review"
+    if _numeric_parent(names, season) and not SE.search(row["name"]):
+        return "review"
+    valid = {item["year"], item["seasonInfo"].get(str(season), {}).get("year")}
+    valid.update(int(year) for title in _titles(item) if title for year in YEAR.findall(title))
+    if item["year"] and any(int(year) not in valid for year in YEAR.findall(label)):
+        return "review"
     name = row["name"]
     if not _name_matches(item, name):
         # A bundle may contain several different shows. Only simple episode
@@ -80,6 +101,19 @@ def _confidence(item, names, row, season):
         if re.search(r"[a-zA-Z\u3400-\u9fff]{2,}", prefix) and not re.match(r"^\s*\[?\d{1,3}(?!\d)", name):
             return "review"
     return "exact"
+
+
+def single_match(item, row, names, gap):
+    """Apply the same edition checks to manual episode repair and batch repair."""
+    match = share_match(row, names, gap)
+    if row["kind"] == "folder":
+        return match if _edition_matches(item, norm(row["name"])) else "other-season"
+    if match in ("blocked", "different"):
+        return match
+    confidence = _confidence(item, names, row, gap.season)
+    if not confidence:
+        return "blocked"
+    return "unknown" if match == "exact" and confidence == "review" else match
 
 
 def _target(row, names, targets):
@@ -92,7 +126,8 @@ def _target(row, names, targets):
     gap = targets.get((sn, ep))
     if not gap:
         return None
-    if share_match({"name": name, "kind": row["kind"]}, names, gap) != "exact":
+    match = share_match({"name": name, "kind": row["kind"]}, names, gap)
+    if match != "exact" and not (match == "number" and _numeric_parent(names, sn)):
         return None
     return sn, ep
 

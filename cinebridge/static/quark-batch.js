@@ -70,8 +70,8 @@ globalThis.cueBatch = (() => {
       const size = [f.quality,formatBytes(f.size)].filter(Boolean).join(" · ");
       return `<li class="q-batch-option">
         <label class="q-line"><input type="checkbox" ${change("selected")} ${checked(row.selected)}
-          aria-label="${f.review?"核对剧名并选择":"选择"} ${id}"><strong class="num">${id}</strong>
-          ${f.review?'<span class="q-batch-review">请核对剧名后勾选</span>':""}
+          aria-label="${f.review?"核对剧名和季号并选择":"选择"} ${id}"><strong class="num">${id}</strong>
+          ${f.review?'<span class="q-batch-review">请核对剧名与季号后勾选</span>':""}
           <span class="drawer-sub num">${esc(size)}</span></label>
         <div class="q-batch-file">
           ${row.options.length>1 ? `<select class="select" aria-label="选择 ${id} 版本" ${change("version")}>

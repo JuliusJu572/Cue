@@ -23,16 +23,20 @@ globalThis.cueSeasons = (() => {
     const series = n===-1;
     const entry = series ? item : data(item,n);
     const rt = !series && audience(entry);
-    const value = rt || number(entry.rating || (series && item.extra?.rating));
+    const primary = series && number(item.extra?.rating);
+    const maze = series && !primary && item.ratingSource==="TVmaze";
+    const value = primary || rt || number(entry.rating);
     const sid = series ? item.subject : entry.douban;
     const imdb = series && /^tt\d{7,10}$/.test(sid || "");
     // A manually selected Douban season is not a whole-series rating.
     if (series && !imdb || !series && !n) return "";
     const type = series ? "全剧" : "本季";
-    const source = imdb ? "IMDb" : rt ? "RT 观众" : "豆瓣";
+    if (maze && (!Number.isSafeInteger(item.tvmaze) || item.tvmaze<=0)) return "";
+    const source = maze ? "TVmaze" : imdb ? "IMDb" : rt ? "RT 观众" : "豆瓣";
     if (!value) return entry.art || series ? `<span class="season-empty">${type}暂无评分</span>` : "";
     const text = `<span>${type} · ${source}</span> <b>★ ${value}</b>`;
-    const url = rt ? "https://www.rottentomatoes.com"+entry.rt : imdb ? `https://www.imdb.com/title/${sid}/` :
+    const url = maze ? `https://www.tvmaze.com/shows/${item.tvmaze}` :
+      rt ? "https://www.rottentomatoes.com"+entry.rt : imdb ? `https://www.imdb.com/title/${sid}/` :
       /^\d{1,16}$/.test(sid || "") ? `https://movie.douban.com/subject/${sid}/` : "";
     return url ? anchor(url,text,`${type}评分 ${source} ${value}，查看来源`) : text;
   }
@@ -80,7 +84,8 @@ globalThis.cueSeasons = (() => {
   }
 
   const incomplete = item => item.online && /^tt\d+$/.test(item.subject || "") &&
-    item.files.some(f=>f.season>0 && (!data(item,f.season).art || !number(data(item,f.season).rating) && !audience(data(item,f.season))));
+    (!number(item.rating || item.extra?.rating) || item.files.some(f=>f.season>0 &&
+      (!data(item,f.season).art || !number(data(item,f.season).rating) && !audience(data(item,f.season)))));
   async function refresh(item,api,signal,paint,retry=false) {
     if (!item.online || !retry && !item.seasonsDue && !item.seasonsBusy) return;
     const url = "/api/quark/library/item/"+item.id+"/seasons";
@@ -90,6 +95,7 @@ globalThis.cueSeasons = (() => {
         const reply = await api(url,{method:"POST",body:retry && !count?{retry:true}:{},signal});
         if (signal.aborted || item.id!==reply.id || item.subject!==reply.subject) return;
         const changed = JSON.stringify(item.seasonInfo)!==JSON.stringify(reply.seasonInfo) ||
+          item.rating!==reply.rating || item.ratingSource!==reply.ratingSource ||
           item.seasonsBusy !== reply.seasonsBusy || JSON.stringify(item.gaps)!==JSON.stringify(reply.gaps);
         Object.assign(item,reply);
         item.missing = missing(item);

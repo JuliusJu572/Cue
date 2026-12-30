@@ -81,6 +81,9 @@ def _season_path(doc, path, n, row):
         if label.startswith("season"):
             if ref != f"{path}/s{n:02}" or label != f"season{n}":
                 continue
+        elif label in ("limitedseries", "miniseries"):
+            if n != 1 or ref != f"{path}/s01":
+                continue
         elif label != key(row.get("name", "").split(":")[-1]):
             continue
         options.add((ref, label))

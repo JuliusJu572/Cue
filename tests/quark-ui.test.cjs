@@ -365,6 +365,10 @@ test("season cards display independent ratings, artwork and missing counts witho
   const episodes=[{season:1,episode:1,rating:"4.7",progress:{done:true}},{season:2,episode:1,rating:"2.2"}];
   assert.match(cueSeasons.rating(item),/全剧 · IMDb.*8\.4/);
   assert.match(cueSeasons.rating(item),/www.imdb.com\/title\/tt1234567\//);
+  const fallback={...item,rating:"6.7",ratingSource:"TVmaze"};
+  assert.match(cueSeasons.rating(fallback),/www.tvmaze.com\/shows\/102[\s\S]*全剧 · TVmaze.*6\.7/);
+  assert.match(cueSeasons.rating({...fallback,extra:{rating:"8.4"}}),/全剧 · IMDb.*8\.4/);
+  assert.doesNotMatch(cueSeasons.rating({...fallback,tvmaze:"spoof"}),/IMDb|spoof|TVmaze/);
   assert.match(cueSeasons.rating(item,1),/本季 · 豆瓣.*8\.9/);
   assert.match(cueSeasons.rating(item,2),/本季 · RT 观众.*4\.4\/5/);
   assert.equal(cueSeasons.rating({...item,subject:"123456"}),"");
@@ -382,7 +386,7 @@ test("late season data cannot overwrite the next match and retry is explicit",as
   const start={online:true,id:"uid",subject:"tt1234567",seasonInfo:{},gaps:{},files:[{season:1}]};
   const item={...start}, controller=new AbortController(), requests=[];
   let updates=0;
-  const reply={id:item.id,subject:item.subject,seasonInfo:{1:{rating:"9.0",art:"pic"}},gaps:{1:[1,2]}};
+  const reply={id:item.id,subject:item.subject,rating:"8.0",ratingSource:"IMDb",seasonInfo:{1:{rating:"9.0",art:"pic"}},gaps:{1:[1,2]}};
   const run=(data,retry=false)=>cueSeasons.refresh(item,async(url,opts)=>{
     requests.push(opts.body);return data;
   },controller.signal,()=>updates++,retry);

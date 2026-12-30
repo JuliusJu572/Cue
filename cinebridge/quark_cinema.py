@@ -173,8 +173,14 @@ def summarize(item, history, missing=None):
     missing = _gaps(item) if missing is None else missing
     # A Douban season subject is not a whole-series score for the wall or its filters.
     rating = item.get("extra", {}).get("rating", "")
-    if serial and not sources.IMDB.fullmatch(hit.get("subject", "")):
-        rating = ""
+    source = "IMDb" if sources.IMDB.fullmatch(hit.get("subject", "")) else "豆瓣"
+    if serial:
+        seasons_data = item.get("seasonInfo", {})
+        if source != "IMDb":
+            rating = ""
+        elif not rating and seasons_data.get("tvmaze"):
+            rating = seasons_data.get("tvmazeRating", "")
+            source = "TVmaze"
     main = max(files, key=lambda f: (f["height"], f["size"]))
     last = max((history.get(f["fid"], {}) for f in files), key=lambda x: x.get("updated", 0), default={})
     return {
@@ -200,6 +206,7 @@ def summarize(item, history, missing=None):
         "updated": item["updated"],
         "last": last.get("updated", 0),
         "rating": rating,
+        "ratingSource": source if rating else "",
         "manual": bool(item.get("manual")),
     }
 
