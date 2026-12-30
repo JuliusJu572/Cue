@@ -4,7 +4,8 @@
 window.createQuarkChannel = function ({query = "", address = "", telegram = null, gap = null, fallback = "", root, post, remove, run, draw, esc, button, current, preview}) {
   const get = selector => root.querySelector(selector);
   const terms = {query, page:1, source:telegram?.source || "", only:false, anchor:false, online:false};
-  if (gap) terms.gap = gap.spec;
+  if (gap?.repair) { terms.repair = gap.spec; terms.only = true; }
+  else if (gap) terms.gap = gap.spec;
   if (telegram?.before) terms.before=telegram.before;
   let direct = telegram?.post;
   let initial = telegram?.source ? telegram : null;
@@ -141,7 +142,7 @@ window.createQuarkChannel = function ({query = "", address = "", telegram = null
         checked.get(s.ref)==="absent" ? '<span class="drawer-sub">所查目录缺此集</span>' :
         s.preview===true ? '<span class="badge ok">已预览</span>' : s.preview===false ? '<span class="drawer-sub">上次预览失败</span>' : ""}
       ${s.imported ? '<span class="badge ok">曾转存</span>' : ""}
-      ${button("tg-preview", "预览转存", many ? "text-link" : "primary btn-sm", `data-index="${index}" data-share="${i}"`)}
+      ${button("tg-preview", gap?.repair?"比对缺集":"预览转存", many ? "text-link" : "primary btn-sm", `data-index="${index}" data-share="${i}"`)}
     </div>`);
     return `<li class="row-item q-tg-row">
       <div class="row-main">
@@ -191,6 +192,7 @@ window.createQuarkChannel = function ({query = "", address = "", telegram = null
         <span class="drawer-sub num" id="q-index-note">${note} · ${terms.query ? `${data.total} 条 · ${data.quark_total??0} 条含夸克` : `${data.total} / ${source()?.count || count()} 条`}</span>
         ${terms.query && !terms.online ? button("tg-online", "在线搜历史 ↗", "text-link", 'title="仅将当前关键词发给 Telegram"') : ""}
       </div>
+      ${gap?.repair ? `<p class="help q-hole-list num">待补 · ${esc(gap.holes.slice(0,8).join("、"))}${gap.holes.length>8?" 等":""}</p>` : ""}
       ${gap ? `<div class="q-line q-gap-tools">
         ${terms.query!==gap.title ? button("tg-episode","按剧名找","text-link") : ""}
         ${gap.original && gap.original!==gap.title && gap.original!==terms.query ? button("tg-original","搜原名","text-link") : ""}
@@ -201,7 +203,7 @@ window.createQuarkChannel = function ({query = "", address = "", telegram = null
       ${data.hidden ? button("tg-show-all",`显示其余 ${data.hidden} 条非夸克消息`,"text-link") : ""}
       ${terms.query && !terms.online ? '<span class="drawer-sub q-local-policy">仅在线搜索会将关键词发给 Telegram。</span>' : ""}
     </div>${error}
-    ${rows ? `<ul class="row-list">${rows}</ul>` : `<div class="empty-row">${data.other_episodes || data.related ? `暂未找到 ${esc(gap?.code || "这一集")}，可尝试搜原名或在线搜历史。` : "没有匹配的消息，试试其他片名或在线搜历史。"}</div>`}
+    ${rows ? `<ul class="row-list">${rows}</ul>` : `<div class="empty-row">${data.other_episodes || data.related ? `暂未找到${gap?.repair?"缺集所在季的资源":esc(gap?.code || "这一集")}，可尝试搜原名或在线搜历史。` : "没有匹配的消息，试试其他片名或在线搜历史。"}</div>`}
     ${data.has_more || data.page > 1 ? `<div class="q-pages">
       ${button("tg-prev","上一页","ghost btn-sm",data.page === 1 ? "disabled" : "")}
       <span class="help">第 ${data.page} 页</span>${button("tg-next","下一页","ghost btn-sm",data.has_more ? "" : "disabled")}</div>` : ""}

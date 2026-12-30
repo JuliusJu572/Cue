@@ -56,6 +56,10 @@ class Annotation(Body):
     episode: int | None = Field(default=None, ge=1, le=9999)
 
 
+class SeasonLookup(Body):
+    retry: bool = False
+
+
 class Progress(Body):
     fid: Fid
     seconds: float = Field(ge=0, le=604800)
@@ -93,6 +97,10 @@ def mount_wall(router, cinema):
     @router.get("/library/item/{uid}")
     def item(uid: Uid):
         return cinema.item(uid)
+
+    @router.post("/library/item/{uid}/seasons")
+    def seasons(uid: Uid, body: SeasonLookup | None = None):
+        return cinema.seasons.load(uid, retry=bool(body and body.retry))
 
     @router.post("/library/item/{uid}/info")
     def info(uid: Uid):

@@ -14,6 +14,12 @@ CINEMA = "https://v3-cinemeta.strem.io"
 ART = "https://images.metahub.space/poster"
 IMDB_SEARCH = "https://v3.sg.media-imdb.com/suggestion/x/"
 IMDB = re.compile(r"tt\d{7,10}")
+MAZE = "https://api.tvmaze.com"
+MAZE_LOOKUP = re.compile(r"https://api\.tvmaze\.com/lookup/shows\?imdb=tt[0-9]{7,10}")
+MAZE_SHOW = re.compile(r"https://api\.tvmaze\.com/shows/([0-9]{1,9})")
+MAZE_IMAGE = re.compile(
+    r"https://static\.tvmaze\.com/uploads/images/(?:medium_portrait|original_untouched|original|medium_landscape)/[0-9]+/[0-9]+\.(?:jpg|png|webp)"
+)
 UNAVAILABLE = "影片资料暂时不可用，请稍后重试"
 THROTTLE = threading.Lock()
 AGAIN = {}
@@ -52,7 +58,15 @@ LABELS = {
 def _get(url, *, picture=False):
     parsed = urlsplit(url)
     host = parsed.netloc
-    if parsed.scheme != "https" or host not in (*MIRRORS, *MIRRORS.values(), "v3.sg.media-imdb.com"):
+    maze = (
+        MAZE_IMAGE.fullmatch(url)
+        if picture
+        else MAZE_LOOKUP.fullmatch(url)
+        or (parsed.query == "embed[]=seasons&embed[]=episodes" and MAZE_SHOW.fullmatch(url.split("?")[0]))
+    )
+    if parsed.scheme != "https" or (
+        not maze and host not in (*MIRRORS, *MIRRORS.values(), "v3.sg.media-imdb.com")
+    ):
         raise ValueError(UNAVAILABLE)
     with THROTTLE:
         delay = max(0, AGAIN.get(host, 0) - time.monotonic())
@@ -76,6 +90,13 @@ def _get(url, *, picture=False):
             res = transport.handle_request(req)
             res.request = req
             try:
+                # TVmaze resolves an IMDb id with a redirect. Consume only
+                # the numeric id. The caller constructs its own bounded request.
+                if res.status_code in (301, 302) and MAZE_LOOKUP.fullmatch(url):
+                    resolved = MAZE_SHOW.fullmatch(res.headers.get("Location", ""))
+                    if not resolved:
+                        raise ValueError(UNAVAILABLE)
+                    return {"id": int(resolved[1])}
                 # These two CDNs delegate cold objects to a fixed origin. Never follow
                 # arbitrary provider redirects, changed paths or query parameters.
                 if res.status_code in (302, 307, 308) and host in MIRRORS:

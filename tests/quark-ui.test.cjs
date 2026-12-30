@@ -195,6 +195,8 @@ test("automatic fallback on decode error and late replies after closing",async()
 });
 
 require("../cinebridge/static/quark-discovery.js");
+require("../cinebridge/static/quark-seasons.js");
+require("../cinebridge/static/quark-batch.js");
 
 test("public Telegram links select one exact post, a channel or an older archive",()=>{
   const parse=cueDiscovery.telegram;
@@ -247,11 +249,11 @@ test("follow just one season or wrapper; never assume a multi-page share is comp
     .map(f=>f.match),["exact","number","unknown","different"]);
 });
 
-function drawerFixture({files=[],failFiles=false}={}) {
+function drawerFixture({files=[],failFiles=false,lastBatch=""}={}) {
   const listeners={}, requests=[], body={scrollTop:0}, window={};
   const document={querySelector:()=>null};
   const context=vm.createContext({window, document, AbortController, URL, setTimeout, clearTimeout});
-  for(const src of ["quark-discovery","quark-channel","quark"]) {
+  for(const src of ["quark-discovery","quark-batch","quark-channel","quark"]) {
     const source=fs.readFileSync(path.join(__dirname,"../cinebridge/static",src+".js"),"utf8");
     vm.runInContext(source,context);
   }
@@ -265,7 +267,7 @@ function drawerFixture({files=[],failFiles=false}={}) {
     const key=path.replace("/api/quark/","");
     requests.push({key, input:opts.body&&JSON.parse(JSON.stringify(opts.body))});
     switch(key) {
-      case "status": return {connected:true,account:"demo",pending:false,home:{folder:"0"}};
+      case "status": return {connected:true,account:"demo",pending:false,lastBatch,home:{folder:"0"}};
       case "files": if(failFiles)throw Error("offline");return {items:files,page:1,has_more:false};
       case "channel/sync": return {started:true};
       case "channel/search": return {sources:[{name:"Example_Channel",count:1}],items:[result],page:1,total:1,quark_total:1};
@@ -276,6 +278,14 @@ function drawerFixture({files=[],failFiles=false}={}) {
         {kind:"video",name:"S01E01.mp4",fid:"clip",match:"exact"},
         {kind:"video",name:"S01E02.mp4",fid:"other",match:"different"},
       ],trail:[{name:"S01",folder:"remote1"}],id:"leaf",page:1};
+      case "share/compare":return {id:"plan",title:"示例剧",season:0,existing:3,entries:[
+        {season:1,episode:1,path:"剧 / 示例剧 / 第一季",options:[
+          {key:"opaque",name:"示例剧.S01E01.mkv",size:300,review:false,subtitles:["示例剧.S01E01.srt"]}]},
+        {season:2,episode:3,reason:"未匹配到独立视频",options:[]}
+      ]};
+      case "share/status":
+      case "share/batch":return {status:"completed",fill:{id:"job",gap:{uid:"a".repeat(32),season:1,episode:1},
+        batch:{title:"示例剧",total:1,results:[{gap:{season:1,episode:1},state:"completed",path:"剧 / 示例剧 / 第一季"}]}}};
       case "share/save":return {status:"completed",fill:{id:"job",gap:{uid:"a".repeat(32),season:1,episode:1}}};
       default: throw Error(key);
     }
@@ -342,5 +352,114 @@ test("preview opens the season and never writes until the final confirmation",as
   assert.deepEqual(saves[0].input,{id:"leaf",folder:"local1",fids:["clip"],season_ticket:"dest",manual_path:"",reviewed:false});
   assert.equal(updates(),1);
   assert.match(root.innerHTML,/影视库已更新/);
+  drawer.stop();
+});
+
+
+test("season cards display independent ratings, artwork and missing counts without using episode scores",()=>{
+  const item={subject:"tt1234567",rating:"8.4",tvmaze:102,seasonInfo:{
+    1:{year:2020,art:"p1",douban:"123456",rating:"8.9"},
+    2:{year:2021,art:"p2",rt:"/tv/postcards/s02",rtRating:"4.4"},
+    3:{year:2022,art:"p3",rt:"//unknown.invalid/tv/test/s03",rtRating:"5"},
+  },gaps:{2:[3,5]}};
+  const episodes=[{season:1,episode:1,rating:"4.7",progress:{done:true}},{season:2,episode:1,rating:"2.2"}];
+  assert.match(cueSeasons.rating(item),/全剧 · IMDb.*8\.4/);
+  assert.match(cueSeasons.rating(item),/www.imdb.com\/title\/tt1234567\//);
+  assert.match(cueSeasons.rating(item,1),/本季 · 豆瓣.*8\.9/);
+  assert.match(cueSeasons.rating(item,2),/本季 · RT 观众.*4\.4\/5/);
+  assert.equal(cueSeasons.rating({...item,subject:"123456"}),"");
+  assert.equal(cueSeasons.rating(item,0),"");
+  assert.doesNotMatch(cueSeasons.rating(item,3),/href|unknown|★/);
+  assert.match(cueSeasons.legend(item),/豆瓣 10 分制 · RT 5 分制/);
+  assert.match(cueSeasons.source(item),/tvmaze\.com\/shows\/102/);
+  const card = (n,opts)=>cueSeasons.card(item,n,episodes,String,x=>"/poster/"+x.art,opts);
+  assert.match(card(1,{href:"#s1"}),/href="#s1"[\s\S]*src="\/poster\/p1"[\s\S]*已看 1 \/ 1 集/);
+  assert.match(card(2,{selected:true}),/aria-pressed="true"[\s\S]*src="\/poster\/p2"[\s\S]*缺 2 集/);
+  assert.doesNotMatch(card(2,{}),/2\.2|8\.4|4\.7|p1/);
+});
+
+test("late season data cannot overwrite the next match and retry is explicit",async()=>{
+  const start={online:true,id:"uid",subject:"tt1234567",seasonInfo:{},gaps:{},files:[{season:1}]};
+  const item={...start}, controller=new AbortController(), requests=[];
+  let updates=0;
+  const reply={id:item.id,subject:item.subject,seasonInfo:{1:{rating:"9.0",art:"pic"}},gaps:{1:[1,2]}};
+  const run=(data,retry=false)=>cueSeasons.refresh(item,async(url,opts)=>{
+    requests.push(opts.body);return data;
+  },controller.signal,()=>updates++,retry);
+  assert.equal(cueSeasons.incomplete(item),true);
+  await run(reply);
+  assert.equal(requests.length,0);
+  await run({...reply,subject:"tt0000001"},true);
+  assert.equal(updates,0);
+  await run(reply,true);
+  assert.deepEqual(requests,[{retry:true},{retry:true}]);
+  assert.equal(item.missing,2);
+  assert.equal(cueSeasons.incomplete(item),false);
+  controller.abort();
+  await run({...start},true);
+  assert.equal(updates,1);
+  assert.deepEqual(item.seasonInfo,reply.seasonInfo);
+});
+
+test("missing-only picker chooses one version, requires explicit review and keeps subtitles optional",()=>{
+  const show={id:"a".repeat(32),title:"示例剧",gaps:{1:[1,4],2:[7]}};
+  assert.deepEqual(cueBatch.context(show).holes,["S01E01","S01E04","S02E07"]);
+  assert.deepEqual(cueBatch.context(show,2).spec,{uid:show.id,season:2});
+  assert.equal(cueBatch.context(show,3),null);
+  const exact={key:"right",review:false,subtitles:["字幕.srt"]};
+  const other={key:"alternate",review:true,subtitles:[]};
+  const plan=cueBatch.prepare({entries:[{options:[exact,other]},{options:[other]},{options:[]}]});
+  assert.deepEqual(cueBatch.picks(plan),[{key:"right",reviewed:false,subtitles:false}]);
+  cueBatch.adjust(plan,0,"subtitles",true);
+  assert.equal(cueBatch.picks(plan)[0].subtitles,true);
+  cueBatch.adjust(plan,0,"version","1");
+  assert.deepEqual(cueBatch.picks(plan),[]);
+  cueBatch.adjust(plan,0,"selected",true);
+  assert.deepEqual(cueBatch.picks(plan),[{key:"alternate",reviewed:true,subtitles:false}]);
+  const noPath=cueBatch.prepare({entries:[{reason:"季目录不唯一",options:[]}]});
+  assert.deepEqual(cueBatch.picks(noPath),[]);
+  const large=cueBatch.prepare({entries:Array.from({length:75},()=>({options:[exact]}))});
+  assert.equal(cueBatch.picks(large).length,50);
+});
+
+test("channel repair previews without writing and submits only one confirmed plan on double click",async()=>{
+  const {drawer,root,requests,click,flush,updates}=drawerFixture();
+  const repair=cueBatch.context({id:"a".repeat(32),title:"示例剧",gaps:{1:[1],2:[3]}});
+  drawer.open({channel:true,query:repair.title,repair});
+  await flush();
+  const args=requests.find(x=>x.key==="channel/search").input;
+  assert.deepEqual(args.repair,repair.spec);
+  assert.equal(args.only,true);
+  assert.match(root.innerHTML,/待补 · S01E01、S02E03/);
+  click("tg-preview",{index:"0",share:"0"});
+  await flush();
+  assert.deepEqual(requests.at(-1),{key:"share/compare",input:{id:"start",...repair.spec}});
+  assert.equal(requests.some(x=>x.key==="share/batch"||x.key==="share/save"),false);
+  assert.match(root.innerHTML,/剧 \/ 示例剧 \/ 第一季/);
+  assert.match(root.innerHTML,/未匹配到独立视频/);
+  assert.match(root.innerHTML,/确认转存 1 集/);
+  click("save-batch");click("save-batch");
+  await flush();
+  assert.deepEqual(requests.filter(x=>x.key==="share/batch").map(x=>x.input),
+    [{id:"plan",picks:[{key:"opaque",reviewed:false,subtitles:false}]}]);
+  assert.equal(updates(),1);
+  assert.match(root.innerHTML,/已入库 1 \/ 1 集/);
+  drawer.stop();
+});
+
+test("a closed batch drawer can reopen the last receipt without resubmitting",async()=>{
+  const {drawer,root,requests,click,flush}=drawerFixture({lastBatch:"job"});
+  drawer.open();
+  await flush();
+  click("share");
+  assert.match(root.innerHTML,/查看上次补集结果/);
+  click("last-batch");
+  await flush();
+  assert.deepEqual(requests.at(-1),{key:"share/status",input:{job:"job"}});
+  assert.match(root.innerHTML,/已保存到 剧 \/ 示例剧 \/ 第一季/);
+  assert.match(root.innerHTML,/S01E01/);
+  click("close-batch");
+  assert.match(root.innerHTML,/查看上次补集结果/);
+  assert.equal(requests.some(r=>r.key==="share/batch"||r.key==="share/save"),false);
   drawer.stop();
 });

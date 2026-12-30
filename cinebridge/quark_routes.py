@@ -12,11 +12,11 @@ from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import quark, quark_fill, quark_stream
+from . import quark, quark_batch, quark_fill, quark_stream
 from .core import parse_host_header
 from .quark_channel import Channels, mount_channel
 from .quark_cinema import Cinema
-from .quark_episode import Gap, destinations, requested_item, share_match
+from .quark_episode import Gap, Repair, destinations, requested_gaps, requested_item, share_match
 from .quark_targets import mount_targets
 from .quark_wall_routes import mount_wall
 
@@ -94,6 +94,7 @@ class TransferStatus(Body):
 
 class Preview(Body):
     gap: Gap | None = None
+    repair: Repair | None = None
     link: str = Field(default="", max_length=2048)
     channel_ref: str = Field(default="", pattern=r"^(?:[0-9a-f]{32})?$")
     passcode: str = Field(default="", max_length=16)
@@ -286,12 +287,14 @@ def attach_quark(app, store, guard_demo):
         library.transfers.resume()
         with library.lock:
             current = library.read()
+            job = current.get("fill", {})
+            finished = job.get("batch") and job.get("state") not in (*quark_fill.ACTIVE, "check")
             return {
                 "connected": bool(current),
+                "lastBatch": job["id"] if finished else "",
                 "account": current.get("account", ""),
                 "home": current.get("home", ROOT),
-                "pending": bool(current.get("task"))
-                or current.get("fill", {}).get("state") in quark_fill.ACTIVE,
+                "pending": bool(current.get("task")) or job.get("state") in quark_fill.ACTIVE,
             }
 
     @router.post("/qr/start")
@@ -363,6 +366,8 @@ def attach_quark(app, store, guard_demo):
             for row in listing["items"]:
                 row["match"] = share_match(row, [r["name"] for r in trail], gap)
             private["gap"] = gap.model_dump()
+        private["page"] = listing["page"]
+        private["more"] = listing["has_more"]
         private["trail"] = trail
         private["choices"] = {r["fid"]: r for r in listing["items"]}
         return {**listing, "trail": trail, "id": library.issue("share", private, 600)}
@@ -372,6 +377,10 @@ def attach_quark(app, store, guard_demo):
         with library.connected() as (client, _):
             if bool(body.channel_ref) == bool(body.link):
                 raise ValueError("请选择一条频道分享，或输入一个夸克分享链接")
+            if body.gap and body.repair:
+                raise ValueError("请只选择一种补集范围")
+            if body.repair:
+                requested_gaps(library.cinema, body.repair)
             if body.gap:
                 requested_item(library.cinema, body.gap)
             link, code = library.channel.resolve(body.channel_ref) if body.channel_ref else (body.link, "")
@@ -384,6 +393,8 @@ def attach_quark(app, store, guard_demo):
             if body.channel_ref:
                 library.channel.note_preview(body.channel_ref, True)
                 private["channel_ref"] = body.channel_ref
+            if body.repair:
+                private["repair"] = body.repair.model_dump()
             return page_ticket(listing, private, [], body.gap)
 
     @router.post("/share/browse")
@@ -403,8 +414,18 @@ def attach_quark(app, store, guard_demo):
             listing, private = client.share_page(parent, body.folder, body.page)
             if parent.get("channel_ref"):
                 private["channel_ref"] = parent["channel_ref"]
+            if parent.get("repair"):
+                private["repair"] = parent["repair"]
             gap = Gap(**parent["gap"]) if parent.get("gap") else None
             return page_ticket(listing, private, trail, gap)
+
+    @router.post("/share/compare")
+    def compare(body: quark_batch.Compare):
+        return quark_batch.compare(library, body)
+
+    @router.post("/share/batch")
+    def confirm_batch(body: quark_batch.Confirm):
+        return quark_batch.start(library, body)
 
     @router.post("/share/save")
     def save(body: Save):
@@ -412,6 +433,8 @@ def attach_quark(app, store, guard_demo):
             if session.get("task") or session.get("fill", {}).get("state") in quark_fill.ACTIVE:
                 raise ValueError("有转存任务未确认，请先查看进度")
             private = library.resolve(body.id, "share")
+            if private.get("repair"):
+                raise ValueError("批量补集只能确认比对过的缺集")
             if len(body.fids) != len(set(body.fids)) or not all(private["tokens"].get(f) for f in body.fids):
                 raise ValueError("请选择当前分享内的文件")
             job = None

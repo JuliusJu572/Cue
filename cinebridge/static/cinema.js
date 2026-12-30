@@ -494,16 +494,17 @@ window.createCueCinema = function ({
     }
   }
 
-  function metadata(item) {
+  function metadata(item, showSeriesRating=false) {
     const x = item.extra || {};
     const source = item.subject?.startsWith("tt") ? "IMDb" : "豆瓣";
-    const facts = dots([item.year, scale(item), item.genres?.join(" · ") || x.info, x.rating && `${source} ${x.rating}`]);
+    const facts = dots([item.year, scale(item), item.genres?.join(" · ") || x.info, !series(item) && x.rating && `${source} ${x.rating}`]);
     return `<div class="cinema-facts">
       <img class="cinema-art" src="${esc(poster(item))}" alt="" data-art="${item.id}">
       <div class="row-main">
         <h3 class="row-title">${esc(item.title)}</h3>
         ${item.original && item.original !== item.title ? `<p class="row-sub">${esc(item.original)}</p>` : ""}
         <p class="row-sub num">${esc(facts)}</p>
+        ${series(item) && showSeriesRating ? `<div class="season-summary num">${cueSeasons.rating(item)}</div>` : ""}
         ${item.languages?.length ? `<p class="row-sub">原声 ${esc(item.languages.join("、"))}</p>` : ""}
         ${x.director ? `<p class="row-sub">导演 ${esc(x.director)}</p>` : ""}
         ${x.cast ? `<p class="row-sub">主演 ${esc(x.cast)}</p>` : ""}
@@ -511,8 +512,8 @@ window.createCueCinema = function ({
       </div></div>
       ${x.overview ? `<p class="help cinema-overview">${esc(x.overview)}</p>` : ""}`;
   }
-  function detailsHtml(item) {
-    return `<section id="cinema-info" aria-label="影片资料">${metadata(item)}</section>
+  function detailsHtml(item, showSeriesRating=false) {
+    return `<section id="cinema-info" aria-label="影片资料">${metadata(item,showSeriesRating)}</section>
       <div class="q-footer">
         <span class="drawer-sub">${esc(dots(["夸克网盘", item.versions > 1 ? `${item.versions} 个文件` : item.quality]))}</span>
         ${!creator(item) ? button("tags","编辑标签","text-link") : ""}
@@ -528,7 +529,9 @@ window.createCueCinema = function ({
       const extra = await post(pathFor(item)+"/info",{},owner.controller.signal);
       if (current(owner) && get("#cinema-info")) {
         item.extra = extra;
-        get("#cinema-info").innerHTML = metadata(item);
+        get("#cinema-info").innerHTML = metadata(item,owner.mode!=="detail");
+        const ratings=get(".cinema-rating");
+        if (ratings) ratings.innerHTML=cueSeasons.rating(item)+cueSeasons.rating(item,owner.season);
       }
     } catch (err) {
       if (err.status === 401) fail(owner,err);
@@ -599,6 +602,12 @@ window.createCueCinema = function ({
     const returnSeries = owner ? () => open(item.id,owner.prev,false,"",season) : null;
     findChannel(item.title.slice(0,100),{gap,returnSeries});
   }
+  function findRepair(item,season=0,owner=null) {
+    const repair = cueBatch.context(item,season);
+    if (!repair) return;
+    const returnSeries = owner ? () => open(item.id,owner.prev,false,"",owner.season) : null;
+    findChannel(item.title.slice(0,100),{repair,returnSeries});
+  }
   function numberingNote(files,missing) {
     const conflicts = files.filter(f => f.checkSeasons?.length).map(f => f.episode);
     const notes = [];
@@ -606,6 +615,13 @@ window.createCueCinema = function ({
     if (conflicts.length) notes.push(`第 ${conflicts.join("、")} 集与其他季的同集号文件大小和时长相同，已保留各季标注。`);
     return notes.length ? `<p class="help cinema-numbering">${esc(notes.join("。"))}</p>` : "";
   }
+  function seasonStrip(item,episodes,seasons,season) {
+    const cards = seasons.map(n=>cueSeasons.card(item,n,episodes,esc,poster,{selected:n===season})).join("");
+    return `<div class="cinema-rating season-summary">
+        ${cueSeasons.rating(item)}${cueSeasons.rating(item,season)}</div>
+      ${seasons.length>1 ? `<div class="season-strip" role="group" aria-label="海报选季">${cards}</div>` : ""}`;
+  }
+
   function detail(item, prev, selected, issueQuery) {
     releasePlayer();
     if (creator(item)) return channel(item,prev,issueQuery);
@@ -616,25 +632,42 @@ window.createCueCinema = function ({
     const season = selected ?? suggested.season;
     const seasons = [...new Set(episodes.map(f => f.season))];
     const inSeason = episodes.filter(f => f.season === season);
-    const missing = item.gaps?.[season] || [];
     const editions = versionCounts(item);
     const next = season === suggested.season ? suggested : mostRecent(inSeason) || inSeason[0] || suggested;
     const label = next.progress?.at ? `继续播放 ${clock(next.progress.at)}` :
       recent && recent !== next && next === suggested ? "播放下一集" : "播放";
     const start = series(item) && next.episode ? `${label} · ${seasons.length > 1 ? seasonText(next.season) + " " : ""}${episodeText(next)}` : label;
-    const owner = show("detail",item.title, `<div class="cinema-start">
-      ${button("play",start,"primary btn-sm",next.fid)}
-      ${series(item) ? `<select class="select" id="cinema-season" aria-label="选择季">
-        ${seasons.map(n => `<option value="${n}" ${n === season ? "selected" : ""}>${seasonText(n)}</option>`).join("")}
-        </select>` : ""}</div>
-      ${series(item) ? `${numberingNote(inSeason,missing)}<div class="cinema-episodes ${season === 0 ? "cinema-specials" : ""}" role="group" aria-label="${seasonText(season)}选集">
+    function choices() {
+      const missing = item.gaps?.[season] || [];
+      const holes = cueSeasons.missing(item);
+      const actions = holes ? `<div class="q-line cinema-repair">${button("repair",`补缺集 · ${holes} 集`,"secondary btn-sm","0")}
+        ${missing.length && holes>missing.length ? button("repair","仅补本季","text-link",String(season)) : ""}</div>` : "";
+      return `${seasonStrip(item,episodes,seasons,season)}${actions}${numberingNote(inSeason,missing)}<div class="cinema-episodes ${season === 0 ? "cinema-specials" : ""}" role="group" aria-label="${seasonText(season)}选集">
         ${cueDiscovery.episodeList(inSeason,missing).map(f => f.missing ?
           `<button type="button" data-wall="gap" data-value="${f.episode}" class="ghost btn-sm cinema-gap"
             aria-label="第 ${f.episode} 集，去 Telegram 补集">第 ${f.episode} 集 · 补集</button>` :
           `<button type="button" data-wall="play" data-value="${esc(f.fid)}" class="ghost btn-sm ${f.progress ? "seen" : ""}"
             title="${esc(f.name)}">${esc(episodeText(f))}${editions.get(episodeId(f)) > 1 ? `<small aria-label="${editions.get(episodeId(f))} 个版本">×${editions.get(episodeId(f))}</small>` : ""}${f.progress?.done ? " ✓" : f.progress?.at ? ` · ${clock(f.progress.at)}` : ""}</button>`
-        ).join("")}</div>` : ""}
+        ).join("")}</div>${cueSeasons.source(item)}`;
+    }
+    const owner = show("detail",item.title, `<div class="cinema-start">
+      ${button("play",start,"primary btn-sm",next.fid)}
+      ${series(item) ? `<select class="select" id="cinema-season" aria-label="选择季">
+        ${seasons.map(n => `<option value="${n}" ${n === season ? "selected" : ""}>${seasonText(n)}</option>`).join("")}
+        </select>` : ""}</div>
+      ${series(item) ? `<div id="cinema-choices">${choices()}</div>` : ""}
       ${detailsHtml(item)}`, {prev, state:{item,season}});
+    const strip = get(".season-strip"), chosen = strip?.querySelector('[aria-pressed="true"]');
+    if (chosen) strip.scrollLeft = chosen.offsetLeft - (strip.clientWidth-chosen.offsetWidth)/2;
+    void cueSeasons.refresh(item,api,owner.controller.signal,()=>{
+      if (!current(owner) || !get("#cinema-choices")) return;
+      const scroll = get(".season-strip")?.scrollLeft || 0;
+      const focused = document.activeElement;
+      const currentSeason = focused?.dataset?.wall==="season" ? focused.dataset.value : null;
+      get("#cinema-choices").innerHTML = choices();
+      if (get(".season-strip")) get(".season-strip").scrollLeft = scroll;
+      if (currentSeason) get(`.season-card[data-value="${currentSeason}"]`)?.focus({preventScroll:true});
+    });
     void fetchInfo(owner);
   }
 
@@ -733,7 +766,7 @@ window.createCueCinema = function ({
           ${esc(dots([`版本 ${n+1}`,f.quality,formatBytes(f.size)]))}</option>`).join("")}</select></label>` : ""}
       <details class="cinema-source"><summary>网盘文件</summary><p class="help">${esc([file.folder,file.name].filter(Boolean).join(" / "))}</p></details>
       ${localLabel(item,file)}
-      ${detailsHtml(item)}`, {prev, state:{item,file,season:file.season}});
+      ${detailsHtml(item,true)}`, {prev, state:{item,file,season:file.season}});
     const video = get("video");
     const p = player = {video,item,file,started:false,ended:false,saved:-1,checkpoint:0};
     video.addEventListener("playing", () => {
@@ -860,7 +893,7 @@ window.createCueCinema = function ({
         <div id="cinema-roots"></div>
         <label class="q-file"><input id="cinema-online" type="checkbox" ${form.online ? "checked" : ""}>
           <span class="row-main"><span class="row-title">在线匹配海报和影片资料</span>
-          <span class="row-sub">用提取的片名、原名或公开条目编号查询 Cinemeta、IMDb、豆瓣和 Wikidata。UP 主视频仅用网盘缩略图，不参与在线搜片。关闭后沿用已有资料。</span></span></label>
+          <span class="row-sub">用提取的片名、原名或公开条目编号查询 Cinemeta、IMDb、豆瓣和 Wikidata。分季资料还会查询 TVmaze 和烂番茄。UP 主视频仅用网盘缩略图。关闭后沿用已有资料。</span></span></label>
       </fieldset>
       <p class="help">距上次更新满 12 小时后，再次打开影视库会自动扫描。索引、海报和播放进度加密保存在本机。扫描不会改动网盘文件。</p>
       <p id="cinema-error" class="help" role="alert"></p>`,{prev,state:{form}});
@@ -988,6 +1021,8 @@ window.createCueCinema = function ({
     switch (action) {
       case "back": back(); break;
       case "return-shelf": close(); break;
+      case "season": detail(item,prev,Number(value)); break;
+      case "repair": findRepair(item,Number(value),page); break;
       case "gap": findGap(item,page.season,Number(value),page); break;
       case "also-search": findChannel(page.query.trim()); break;
       case "tab": list(page.query,value); break;
@@ -1052,9 +1087,10 @@ window.createCueCinema = function ({
     } catch (err) { fail(owner,err); }
   }
 
+  if (globalThis.cueSeasons) cueSeasons.listen(root);
   const shelves = window.createCueShelves({
     stage,visible,data:()=>data,empty,esc,api,poster,makeFallbackPoster,scale,play,open,
-    findChannel,findGap,episodeId,orderedEpisodes,episodeText,seasonText,clock,tags:editTags,
+    findChannel,findGap,findRepair,episodeId,orderedEpisodes,episodeText,seasonText,clock,tags:editTags,
   });
   const stageLabel = () => (deck.collection()?.title || deck.labels[deck.category()])+"海报横向浏览";
   function search(term) {
@@ -1063,5 +1099,9 @@ window.createCueCinema = function ({
     list(term);
     return true;
   }
-  return {shelves,load,find,search,includeFolder,openCard,prepare,position:deck.index,focus:deck.focus,deck:() => cards, label, tone, filters, updateFilters, stageLabel, empty, list, open, stop, back, manage, authChanged};
+  async function missingShows() {
+    if (!data && !disconnected) await load(false,false,true);
+    return items().filter(i=>i.missing>0).sort((a,b)=>a.title.localeCompare(b.title,"zh-CN"));
+  }
+  return {shelves,load,find,search,missingShows,includeFolder,openCard,prepare,position:deck.index,focus:deck.focus,deck:() => cards, label, tone, filters, updateFilters, stageLabel, empty, list, open, stop, back, manage, authChanged};
 };

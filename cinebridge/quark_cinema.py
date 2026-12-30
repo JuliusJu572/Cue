@@ -11,8 +11,8 @@ from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
 
 from . import quark_metadata as metadata
+from . import quark_seasons, quark_tags
 from . import quark_sources as sources
-from . import quark_tags
 from .connectors import fetch_poster
 from .quark import Quark
 from .quark_collections import facets, groups
@@ -153,17 +153,28 @@ def carry_matches(entries, prior):
         old = max(
             previous.values(), key=lambda x: (bool(x.get("manual")), x["id"] == e["id"]), default=existing
         )
-        for attr in ("match", "extra", "checked", "manual", "tags", "custom_tags"):
+        for attr in ("match", "extra", "checked", "manual", "tags", "custom_tags", "seasonInfo"):
             if attr in old:
                 e[attr] = old[attr]
 
 
-def summarize(item, history):
+def _gaps(item):
+    if item["kind"] == "series" and section(item) != "creator":
+        return gaps(item["files"], item.get("seasonInfo"))
+    return {}
+
+
+def summarize(item, history, missing=None):
     files = item["files"]
     hit = item.get("match") or {}
     serial = item["kind"] == "series"
     episodes = len({(f["season"], f.get("slot") or f["episode"] or f["fid"]) for f in files}) if serial else 0
     seasons = len({f["season"] for f in files if f["season"]}) if serial else 0
+    missing = _gaps(item) if missing is None else missing
+    # A Douban season subject is not a whole-series score for the wall or its filters.
+    rating = item.get("extra", {}).get("rating", "")
+    if serial and not sources.IMDB.fullmatch(hit.get("subject", "")):
+        rating = ""
     main = max(files, key=lambda f: (f["height"], f["size"]))
     last = max((history.get(f["fid"], {}) for f in files), key=lambda x: x.get("updated", 0), default={})
     return {
@@ -182,12 +193,13 @@ def summarize(item, history):
         "matched": bool(hit),
         "episodes": episodes,
         "seasons": seasons,
+        "missing": sum(map(len, missing.values())),
         "quality": main["quality"],
         "duration": 0 if serial else main["duration"],
         "versions": len(files),
         "updated": item["updated"],
         "last": last.get("updated", 0),
-        "rating": item.get("extra", {}).get("rating", ""),
+        "rating": rating,
         "manual": bool(item.get("manual")),
     }
 
@@ -251,6 +263,7 @@ class Cinema:
         self.history = {}
         self.revision = secrets.token_hex(8)
         self.options = OrderedDict()
+        self.seasons = quark_seasons.SeasonCatalog(self)
         self.tag_lock = threading.Lock()
         self.tag_after = 0
         self.art_limit = threading.BoundedSemaphore(4)
@@ -284,6 +297,7 @@ class Cinema:
             self._data = None
             self.items = {}
             self.history = {}
+            self.seasons.jobs.clear()
             self.options.clear()
             self.status = {"state": "idle"}
             self.changed()
@@ -313,6 +327,7 @@ class Cinema:
             combined["files"] = [f for e in entries for f in e["files"]]
             combined["members"] = [e["id"] for e in entries]
             combined["manual"] = any(e.get("manual") for e in entries)
+            combined["seasonInfo"] = next((e["seasonInfo"] for e in entries if e.get("seasonInfo")), {})
             combined["extra"] = next((e["extra"] for e in entries if e.get("extra")), {})
             sort_files(combined)
             yield combined
@@ -351,9 +366,13 @@ class Cinema:
         with self.lock:
             e = self._view(uid)
             hit = e.get("match") or {}
+            missing = _gaps(e)
             return {
-                **summarize(e, self.history),
-                "gaps": gaps(e["files"]) if e["kind"] == "series" and section(e) != "creator" else {},
+                **summarize(e, self.history, missing),
+                "gaps": missing,
+                **quark_seasons.public(e),
+                "seasonsDue": self._data["online"] and quark_seasons.due(e),
+                "seasonsBusy": uid in self.seasons.jobs,
                 "files": [{**f, "progress": self.history.get(f["fid"])} for f in e["files"]],
                 "subject": hit.get("subject", ""),
                 "wikidata": e.get("tags", {}).get("work", ""),
@@ -522,6 +541,7 @@ class Cinema:
             item.pop("art", None)
             item.pop("cover_file", None)
         item["match"] = hit
+        item.pop("seasonInfo", None)
         item.pop("extra", None)
         item.pop("tags", None)
         item["checked"] = int(time.time())
@@ -568,9 +588,19 @@ class Cinema:
 
     def _prune_art(self):
         active = {_art(e) for e in self.items.values()}
+        active.update(row["art"] for e in self.items.values() for row in quark_seasons.art_rows(e))
         with self.store.db() as db:
             unused = [(row[0],) for row in db.execute("SELECT ref FROM quark_art") if row[0] not in active]
             db.executemany("DELETE FROM quark_art WHERE ref=?", unused)
+
+    def _poster_source(self, ref):
+        for e in self.items.values():
+            if _art(e) == ref:
+                return (e.get("match") or {}) if section(e) != "creator" else {}
+            for row in quark_seasons.art_rows(e):
+                if row["art"] == ref:
+                    return row
+        return None
 
     def poster(self, ref):
         if len(ref) != 32 or not all(c in "0123456789abcdef" for c in ref):
@@ -579,11 +609,8 @@ class Cinema:
             with self.lock:
                 self._ensure()
                 epoch = self.library.epoch
-                hit = next(
-                    (e for e in self.items.values() if _art(e) == ref),
-                    None,
-                )
-                if not hit:
+                hit = self._poster_source(ref)
+                if hit is None:
                     raise HTTPException(404)
                 with self.store.db() as db:
                     cached = db.execute("SELECT value FROM quark_art WHERE ref=?", (ref,)).fetchone()
@@ -593,24 +620,28 @@ class Cinema:
                         return image, _kind(image)
                     except (InvalidToken, ValueError):
                         pass
-                if not self._data["online"] or not hit.get("match") or section(hit) == "creator":
+                if not self._data["online"] or not hit:
                     raise HTTPException(404)
-                hit = hit["match"]
             if not self.art_limit.acquire(timeout=6):
                 raise HTTPException(503)
             try:
-                image = (
-                    sources.artwork(hit["subject"])
-                    if sources.IMDB.fullmatch(hit["subject"])
-                    else fetch_poster(hit["cover"])
-                )
+                if "images" in hit:
+                    image = quark_seasons.artwork(hit)
+                elif sources.IMDB.fullmatch(hit["subject"]):
+                    image = sources.artwork(hit["subject"])
+                else:
+                    image = fetch_poster(hit["cover"])
                 mime = _kind(image)
             except Exception:
                 raise HTTPException(404, "海报暂时无法显示") from None
             finally:
                 self.art_limit.release()
             with self.lock:
-                if epoch != self.library.epoch or not any(e.get("match") is hit for e in self.items.values()):
+                if (
+                    epoch != self.library.epoch
+                    or not self._data["online"]
+                    or self._poster_source(ref) is not hit
+                ):
                     raise HTTPException(404)
                 with self.store.db() as db:
                     db.execute(

@@ -16,17 +16,70 @@ class Gap(BaseModel):
     episode: int = Field(ge=1, le=500)
 
 
-def gaps(files):
-    """Do not infer unaired tails, specials or the beginning of a split season."""
+class Repair(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    uid: str = Field(pattern=r"^[0-9a-f]{32}$")
+    season: int = Field(default=0, ge=0, le=99)
+
+
+def requested_gaps(cinema, repair):
+    item = cinema.item(repair.uid)
+    selected = [
+        Gap(uid=repair.uid, season=int(sn), episode=ep)
+        for sn, numbers in sorted(item["gaps"].items(), key=lambda pair: int(pair[0]))
+        if not repair.season or int(sn) == repair.season
+        for ep in numbers
+    ]
+    if not selected:
+        raise ValueError("当前范围没有缺集，请刷新影视库")
+    return item, selected
+
+
+def covered(name, season, episode):
+    """Accept either end as the parsed episode. Lists are distinct from inclusive ranges."""
+    numbers = {episode}
+    clean = norm(name)
+    for m in EPISODES.finditer(clean):
+        start, end = _number(m[1]), _number(m[4])
+        if episode not in (start, end) or (m[3] and int(m[3]) != season):
+            continue
+        if not 1 <= start < end <= 500:
+            continue
+        if m[2].casefold() in ("+", "&", "、", "e"):
+            numbers.update((start, end))
+        elif end - start <= 30:
+            numbers.update(range(start, end + 1))
+    marker = SE.search(clean)
+    if marker and int(marker[1]) == season and int(marker[2]) == episode:
+        suffix = clean[marker.end() :]
+        while pair := re.match(r"(?i)^[+&. _]*e(?:p)?[ ._-]*(\d{1,3})(?!\d)", suffix):
+            numbers.add(int(pair[1]))
+            suffix = suffix[pair.end() :]
+    return numbers
+
+
+def gaps(files, season_info=None):
+    """Use local holes, plus verified aired endpoints for compatible numbered seasons."""
     seasons = defaultdict(set)
+    uncertain = set()
     for entry in files:
-        if entry.get("season") and entry.get("episode"):
-            seasons[entry["season"]].add(entry["episode"])
+        sn, ep = entry.get("season"), entry.get("episode")
+        if sn and ep:
+            seasons[sn].update({ep} if entry.get("adjusted") else covered(entry.get("name", ""), sn, ep))
+        if sn and (not ep or entry.get("checkSeasons")):
+            uncertain.add(sn)
     result = {}
+    entries = (season_info or {}).get("entries", {})
+    # International and local edits can split the same run differently.
+    # A mismatch anywhere invalidates extrapolating any season's endpoints.
+    compatible = all(eps <= set(entries.get(str(sn), {}).get("aired", [])) for sn, eps in seasons.items())
     for season, numbers in seasons.items():
         start, end = min(numbers), max(numbers)
         if 1 <= season <= 99 and end <= 500:
-            missing = [n for n in range(1 if start <= 3 else start, end) if n not in numbers]
+            likely = set(range(1 if start <= 3 else start, end))
+            if compatible and season not in uncertain:
+                likely.update(entries[str(season)]["aired"])
+            missing = sorted(likely - numbers)
             if missing:
                 result[str(season)] = missing
     return result
@@ -57,11 +110,20 @@ CROSS = re.compile(r"(?i)(?<!\d)(\d{1,2})x(\d{1,3})(?!\d)")
 
 
 FULL_SET = re.compile(
-    rf"(?i)(?:全|共)\s*([{NUM}]{{1,2}})\s*季|(?<![{NUM}])([{NUM}]{{1,2}})\s*季\s*全(?!\s*[{NUM}]+\s*集)"
+    rf"(?i)(?:全|共)\s*([{NUM}]{{1,2}})\s*季|(?<![{NUM}])([{NUM}]{{1,2}})\s*季\s*(?:合集|全(?!\s*[{NUM}]+\s*集))"
 )
 EP_RANGE = re.compile(
     rf"(?i)(?:第|e(?:p)?|(?<=季))\s*([{NUM}]{{1,3}})\s*[-~—–到至]+\s*(?:s(\d{{1,2}}))?"
     rf"(?:第|e(?:p)?)?\s*([{NUM}]{{1,3}})(?!\d)(?:\s*集)?"
+)
+
+
+# Permit leading numeric filenames inside a season, but never infer a second
+# episode from a year, season pack, resolution, audio channel count or bit depth.
+EPISODES = re.compile(
+    rf"(?i)(?:^[\[【(]?\s*|第|e(?:p)?|(?<=季))\s*([{NUM}]{{1,3}})\s*(?:集)?\s*"
+    rf"([-~—–到至+&、]|e)\s*(?:s(\d{{1,2}}))?[ ._-]*(?:第|e(?:p)?)?\s*"
+    rf"([{NUM}]{{1,3}})(?![{NUM}]|[pik]|bit|\.\d|[季部])"
 )
 
 
@@ -112,6 +174,17 @@ def episode_rank(text, gap):
     if re.search("全季|全系列|合集|全集|全[一二三四五六七八九十0-9]+季", text):
         return 2, "合集待核对"
     return 1, "片名匹配"
+
+
+def repair_rank(text, targets):
+    """Give complete sets precedence for multi-season repair, while retaining individual hits."""
+    if len(targets) == 1:
+        return episode_rank(text, targets[0])
+    spans = _spans(text)
+    seasons = {gap.season for gap in targets}
+    if spans and all(any(lo <= sn <= hi for lo, hi in spans) for sn in seasons):
+        return 6, "标题涵盖所缺季"
+    return max(episode_rank(text, gap) for gap in targets)
 
 
 def _season_dir(parts, season):
@@ -208,6 +281,8 @@ def share_match(row, folders, gap):
         "",
         name,
     )
+    if EPISODES.search(name) or len(covered(name, gap.season, gap.episode)) > 1:
+        return "different"
     # A set marked "全六季" is not "第六季". Contradictory parent
     # directories are never silently overridden by a marker on a child.
     markers = set()

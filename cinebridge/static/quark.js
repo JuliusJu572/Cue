@@ -1,6 +1,6 @@
 "use strict";
 // Local Quark drawer. Never send its queries, links or filenames to the public search gateway.
-window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, mount, active, authChanged, showLibrary, includeFolder, episodeReady, close }) {
+window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, mount, active, authChanged, showLibrary, includeFolder, episodeReady, missingShows, showSeries, close }) {
   const HOME = { folder: "0", name: "全部文件" };
   const paths = {
     cloud: "M6.5 18a4.5 4.5 0 1 1 .2-9A6 6 0 0 1 18 10a4 4 0 0 1 0 8Z",
@@ -35,20 +35,21 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
   }
 
   function open({ query = "", link = "", channel = false, address = "", telegram = null,
-      gap = null, returnSeries = null, fallback = false } = {}) {
+      gap = null, repair = null, returnSeries = null, fallback = false } = {}) {
     stop();
     q = {
       controller: new AbortController(), timer: null, auth: null, qr: null, busy: "", error: "",
       trail: [HOME], parents: [], page: 1, listing: null, filter: "all", query:channel ? "" : query, view: link ? "share" : channel ? "channel" : "files",
-      gap, returnSeries, fallback, fill:null, targets:null, seasonTicket:"", manual:false,
+      gap, repair, plan:null, shows:[], returnSeries, fallback, fill:null, targets:null, seasonTicket:"", manual:false,
       link, passcode: "", share: null, chosen: new Set(), preview: null, prompt: "", progress: "",
     };
     const owner = q;
     q.feed = window.createQuarkChannel({
-      query:channel ? query : "", address, telegram, gap, root, post, run, draw, esc, button,
+      query:channel ? query : "", address, telegram, gap:gap||repair, root, post, run, draw, esc, button,
       current:() => q === owner && q.view === "channel" && active() && !q.busy,
       remove:name => api("/api/quark/channel/" + encodeURIComponent(name), {method:"DELETE",signal:q.controller.signal}),
       preview:source => {
+        q.plan = null;
         q.source = source;
         q.view = "share";
         q.prompt = q.link = q.passcode = "";
@@ -62,10 +63,11 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
   }
 
   function header() {
-    if (q.gap) return `<div class="drawer-head q-head q-gap-head">
-      ${button("return-series","‹ 返回选集","drawer-back-btn")}
-      <h2 class="drawer-title" id="drawer-title"><span dir="auto">补集 · ${esc(q.gap.title)}</span>
-        <small class="num">${esc(q.gap.code)}</small></h2>
+    const context = q.gap || q.repair;
+    if (context) return `<div class="drawer-head q-head q-gap-head">
+      ${button("return-series",q.repair && !q.repair.spec.season?"‹ 返回剧集":"‹ 返回选集","drawer-back-btn")}
+      <h2 class="drawer-title" id="drawer-title"><span dir="auto">补集 · ${esc(context.title)}</span>
+        <small class="num">${esc(q.fill?.batch && q.progress?`本次 ${q.fill.batch.total} 集`:context.code)}</small></h2>
       <button type="button" class="icon-close" data-action="close-drawer" aria-label="关闭补集">×</button>
     </div>`;
     const connected = q.auth?.connected;
@@ -95,7 +97,7 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
     </div>`;
     else if (q.preview) body = previewHtml();
     else if (q.view === "channel") body = q.feed.html();
-    else if (q.view === "share") body = (q.source || q.gap ? `<div class="sheet-filter-top q-tg-return">
+    else if (q.view === "share") body = (q.source || q.gap || q.repair ? `<div class="sheet-filter-top q-tg-return">
       ${button("tg-return", "‹ 返回频道", "drawer-back-btn")}
       <span class="drawer-sub" dir="auto">${esc(q.source?.title || "夸克分享")}</span>
       ${q.source ? `<a class="text-link muted" href="${esc(q.source.url)}" target="_blank" rel="noreferrer noopener">原帖 ↗</a>` : ""}
@@ -151,7 +153,8 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
         q.trail = [HOME];
         q.parents = [];
         q.chosen.clear();
-        q.listing = q.share = q.preview = null;
+        q.listing = q.share = q.preview = q.plan = null;
+        q.shows = [];
         q.query = q.link = q.passcode = q.prompt = "";
         q.progress = "";
         q.picking = q.targets = q.fill = null;
@@ -491,6 +494,7 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
   }
 
   function taskHtml() {
+    if (q.fill?.batch) return cueBatch.progress(q,esc,button);
     const task = q.progress;
     const activeGap = q.gap && q.fill && ["uid","season","episode"].every(k=>q.fill.gap[k]===q.gap.spec[k]);
     const indexing = ["scanning","indexing"].includes(q.fill?.state);
@@ -517,8 +521,9 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
 
   function shareHtml() {
     if (q.progress) return taskHtml();
+    if (q.plan) return cueBatch.preview(q,esc,formatBytes,button);
     const selected = q.chosen.size;
-    const dest = destinationHtml();
+    const dest = q.repair ? "" : destinationHtml();
     if (q.prompt === "save") {
       const files = selection();
       const review = q.gap && (q.source?.related || files.some(f=>f.match!=="exact"));
@@ -538,12 +543,14 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
       <textarea id="q-link" class="textarea" maxlength="2048" placeholder="粘贴 https://pan.quark.cn/s/… 或整段分享文案" required>${esc(q.link)}</textarea>`}
       <div class="q-line"><input class="input" id="q-code" type="password" autocomplete="off" maxlength="16"
          value="${esc(q.passcode)}" placeholder="提取码（如有）" aria-label="提取码">
-         <button type="submit" class="primary">预览分享</button></div>${dest}
-      <p class="help">仅预览分享内容，确认后才会转存。磁力片源可在搜索结果中选择「下载到」。</p>
+         <button type="submit" class="primary">${q.repair?"比对缺集":"预览分享"}</button></div>${dest}
+      <p class="help">${q.repair?"先按季比对缺集，确认后只转存勾选的文件。":"仅预览分享内容，确认后才会转存。磁力片源可在搜索结果中选择「下载到」。"}</p>
+      ${q.auth?.lastBatch && !q.source && !q.gap && !q.repair ?
+        `<div>${button("last-batch","查看上次补集结果","text-link")}</div>` : ""}
     </form>`;
     const trail = q.share.trail;
     const absent = q.gap && cueDiscovery.episodeStatus(q.share)==="absent";
-    return `<div class="q-select">${dest}
+    return `${q.shows.length?cueBatch.picker(q,esc,button):""}<div class="q-select">${dest}
         ${trail.length ? `<div class="q-line q-shared-trail">${button("share-up","‹ 上一级","drawer-back-btn")}
           <span class="drawer-sub" dir="auto">${esc(trail.map(v=>v.name).join(" / "))}</span></div>` : ""}
         ${absent ? `<div class="sheet-filter-top q-absent">
@@ -564,10 +571,16 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
   function previewShare(folder = null, page = 1, descend = true) {
     const owner = q;
     const previous = q.share;
-    run("正在读取分享…", async () => {
+    q.plan = null;
+    run(q.repair ? "正在比对分享和网盘中的缺集…" : "正在读取分享…", async () => {
       let data = await (folder === null ? post("share/preview", {
-        link:q.link, channel_ref:q.source?.ref || "", passcode:q.passcode, page, gap:q.gap?.spec,
+        link:q.link, channel_ref:q.source?.ref || "", passcode:q.passcode, page, gap:q.gap?.spec, repair:q.repair?.spec,
       }) : post("share/browse", {id:previous.id, folder, page}));
+      if (owner!==q) return;
+      if (q.repair) return post("share/compare",{id:data.id,...q.repair.spec});
+      if (!q.gap && missingShows) {
+        try { owner.shows=await missingShows(); } catch { owner.shows=[]; }
+      }
       while (owner===q && q.gap && descend) {
         const next = cueDiscovery.nextFolder(data);
         if (!next) break;
@@ -582,6 +595,10 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
       return data;
     }, data => {
       q.chosen.clear();
+      if (q.repair) {
+        q.plan = cueBatch.prepare(data);
+        return draw();
+      }
       if (q.gap) {
         data.items = cueDiscovery.rankedFiles(data.items);
         q.feed.noteEpisode(q.source?.ref,cueDiscovery.episodeStatus(data));
@@ -589,6 +606,56 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
         if (!q.source?.related && videos.length===1 && !data.has_more && page===1) q.chosen.add(videos[0].fid);
       }
       q.share = data;
+      draw();
+    });
+  }
+
+  function compare() {
+    const uid=get("#q-repair-show")?.value;
+    if (!uid) { get("#q-repair-show")?.focus(); return showToast("请先选择要补集的剧"); }
+    run("正在比对分享和网盘中的缺集…",()=>post("share/compare",{id:q.share.id,uid,season:0}),result=>{
+      q.plan=cueBatch.prepare(result);
+      draw();
+    });
+  }
+
+  function saveBatch() {
+    const owner=q;
+    const picks=cueBatch.picks(q.plan);
+    if (!picks.length || picks.length>50) return;
+    const request={id:q.plan.id,picks};
+    run("正在提交选中的缺集…",async()=>{
+      try {
+        const result = await post("share/batch",request);
+        void episodeReady();
+        return result;
+      } catch (err) {
+        if (owner===q) {
+          q.plan=q.share=null;
+          if (!err.isHttpError) { q.progress="uncertain"; void episodeReady(); }
+        }
+        throw err;
+      }
+    },result=>{
+      q.share=q.plan=null;
+      q.chosen.clear();
+      q.progress=result.status;
+      q.fill=result.fill;
+      q.auth.lastBatch=q.fill?.id || "";
+      q.link=q.passcode="";
+      draw();
+      if (q.progress==="pending") q.timer=setTimeout(()=>check(450),700);
+    });
+  }
+
+  function lastBatch() {
+    const job=q.auth.lastBatch;
+    if (!job || q.progress==="pending") return;
+    q.link=get("#q-link")?.value || "";
+    q.passcode=get("#q-code")?.value || "";
+    run("正在读取上次补集结果…",()=>post("share/status",{job}),data=>{
+      q.fill=data.fill;
+      q.progress=data.status;
       draw();
     });
   }
@@ -608,7 +675,8 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
       if (owner !== q) return;
       q.progress = data.status;
       q.fill = data.fill || null;
-      if (q.fill && data.status==="completed") void episodeReady();
+      if (q.fill?.batch) q.auth.lastBatch=q.fill.id;
+      if (q.fill && (data.status==="completed" || (q.fill.batch && data.status!=="pending"))) void episodeReady();
       if (q.view !== "share") {
         if (data.status === "completed") showToast("夸克转存完成");
         if (data.status === "failed") showToast("转存未完成，请在夸克中查看");
@@ -658,6 +726,7 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
       q.chosen.clear();
       q.progress = data.status;
       q.fill = data.fill || null;
+      if (q.fill) q.auth.lastBatch="";
       draw();
       if (data.status === "pending") q.timer = setTimeout(() => check(data.fill ? 120 : 12), 1200);
     });
@@ -665,7 +734,7 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
 
   function feed(restore = false) {
     if (q.picking) cancelPick();
-    q.view = "channel"; q.preview = q.source = q.share = null;
+    q.view = "channel"; q.preview = q.source = q.share = q.plan = null;
     q.prompt = q.error = q.link = q.passcode = "";
     q.chosen.clear();
     if (q.progress !== "pending") q.progress = "";
@@ -683,11 +752,12 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
     }
     if (q.prompt) q.prompt = "";
     else if (q.preview) q.preview = null;
+    else if (q.plan && !q.repair) q.plan=null;
     else if (q.view === "share" && q.share?.trail.length) {
       previewShare(q.share.trail.at(-2)?.folder || "0",1,false);
       return true;
     }
-    else if (q.view === "share" && (q.source || q.gap)) { feed(true); return true; }
+    else if (q.view === "share" && (q.source || q.gap || q.repair)) { feed(true); return true; }
     else if (q.view === "share" && q.share) { q.share = null; q.chosen.clear(); }
     else if (q.picking) { cancelPick(); }
     else if (q.view === "files" && (q.query || q.parents.length || q.trail.length > 1)) {
@@ -728,6 +798,15 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
   });
 
   root.addEventListener("change", e => {
+    if (q?.plan && active() && !q.busy && e.target.dataset.pick) {
+      const {pick,index}=e.target.dataset;
+      cueBatch.adjust(q.plan,Number(index),pick,pick==="version" ? e.target.value : e.target.checked);
+      const y=get(".drawer-body").scrollTop;
+      draw();
+      get(".drawer-body").scrollTop=y;
+      get(`[data-pick="${pick}"][data-index="${index}"]`)?.focus({preventScroll:true});
+      return;
+    }
     if (q && active() && !q.busy && e.target.matches("#q-tg-source,#q-tg-only,#q-tg-anchor")) q.feed.handle("tg-filter");
   });
 
@@ -781,8 +860,14 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
     switch (item.dataset.q) {
       case "search-channel": searchChannels(""); return;
       case "use-target": useTarget(index); break;
+      case "compare": compare(); return;
+      case "close-plan": q.plan=null; break;
+      case "save-batch": saveBatch(); return;
+      case "last-batch": lastBatch(); return;
+      case "close-batch": q.fill=null; q.progress=""; break;
+      case "batch-series": if (q.fill?.gap) showSeries(q.fill.gap.uid); return;
       case "gap-link":
-        q.view = "share"; q.source = q.share = null; q.link = q.passcode = "";
+        q.view = "share"; q.plan = q.source = q.share = null; q.link = q.passcode = "";
         if (q.progress==="pending") check(5);
         else q.progress="";
         break;
@@ -850,7 +935,7 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
       case "edit": q.share = null; q.chosen.clear(); break;
       case "confirm": if (readyToSave()) q.prompt = "save"; break;
       case "save": save(); return;
-      case "another": q.source = q.fill = q.share = null; q.chosen.clear(); q.progress = q.link = q.passcode = ""; break;
+      case "another": q.plan = q.source = q.fill = q.share = null; q.chosen.clear(); q.progress = q.link = q.passcode = ""; break;
       case "check": check(5); return;
       default: return;
     }

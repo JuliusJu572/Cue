@@ -23,7 +23,7 @@ from cryptography.fernet import InvalidToken
 from pydantic import BaseModel, ConfigDict, Field
 
 from .quark import share_code
-from .quark_episode import Gap, episode_rank, requested_item
+from .quark_episode import Gap, Repair, repair_rank, requested_gaps, requested_item
 
 KEY = "quark_public_channel_v1"
 MAX_POSTS = 100000
@@ -509,6 +509,7 @@ class Search(BaseModel):
     only: bool = False
     related: bool = False
     gap: Gap | None = None
+    repair: Repair | None = None
     before: int = Field(default=0, ge=0, le=99999999999)
     anchor: bool = False
     source: str = Field(default="", pattern=f"^(?:{NAME})?$")
@@ -657,7 +658,9 @@ class Channels:
                 self.direct.pop(next(iter(self.direct)))
         return result_row(name, row, imported, previews=previews)
 
-    def search(self, request, imported=(), aliases=()):
+    def search(self, request, imported=(), aliases=(), targets=()):
+        if request.gap:
+            targets = (request.gap,)
         query = request.query
         if request.online and (
             not normalized(query)
@@ -707,7 +710,7 @@ class Channels:
                     continue
                 if request.anchor and src.get("anchor") and post["id"] >= src["anchor"]:
                     continue
-                if not terms and not request.gap:
+                if not terms and not targets:
                     if post["links"]:
                         transferable += 1
                     elif request.only:
@@ -730,12 +733,10 @@ class Channels:
                         for i, v in enumerate(post["links"])
                         if all(w in headline(v["label"]) for w in words)
                     ]
-                if request.gap and label_hits:
+                if targets and label_hits:
                     # A digest may link several seasons separately, often with
                     # the wrong one first. Rank each matched link independently.
-                    labels = [
-                        (episode_rank(post["links"][i]["label"], request.gap)[0], i) for i in label_hits
-                    ]
+                    labels = [(repair_rank(post["links"][i]["label"], targets)[0], i) for i in label_hits]
                     label_hits = [i for n, i in sorted(labels, key=lambda v: -v[0]) if n >= 0]
                     if not label_hits:
                         other += 1
@@ -743,7 +744,7 @@ class Channels:
                 rank, hint = 0, ""
                 title_words = headline(post["title"]) if words else title
                 title_hit = all(w in title_words for w in words)
-                if request.gap:
+                if targets:
                     context = post["links"][label_hits[0]]["label"] if label_hits else post["title"]
                     if len(normalized(context)) < 5 and not label_hits:
                         context += " " + post["text"][:130]
@@ -758,7 +759,7 @@ class Channels:
                             continue
                         rank, hint = 0, "特别篇" if side_story else "仅正文提及"
                     else:
-                        rank, hint = episode_rank(context, request.gap)
+                        rank, hint = repair_rank(context, targets)
                         if rank < 0:
                             other += 1
                             continue
@@ -773,7 +774,7 @@ class Channels:
                     # Keep matches in unrelated synopses below actual title hits.
                     score = (6 if title_hit or label_hits else 0) + 4 * int(shares)
                     score += int(title.startswith(words[0]))
-                    if request.gap:
+                    if targets:
                         score += 12 * rank
                     if previews and shares:
                         primary = [post["links"][n] for n in label_hits] if label_hits else post["links"]
@@ -852,11 +853,17 @@ def mount_channel(router, library):
         if not session:
             raise ValueError("请先连接夸克网盘")
         aliases = ()
-        if body.gap:
-            show = requested_item(library.cinema, body.gap)
+        targets = ()
+        if body.gap and body.repair:
+            raise ValueError("请只选择一种补集方式")
+        if body.gap or body.repair:
+            if body.repair:
+                show, targets = requested_gaps(library.cinema, body.repair)
+            else:
+                show = requested_item(library.cinema, body.gap)
             if normalized(body.query) == normalized(show["title"]):
                 aliases = [show["original"], show["localTitle"], *show["aliases"]]
-        result = channels.search(body, session.get("channel_imports", []), aliases)
+        result = channels.search(body, session.get("channel_imports", []), aliases, targets)
         if epoch != library.epoch:
             raise ValueError("请重新连接夸克网盘")
         return result

@@ -4,7 +4,7 @@
 // opaque local IDs only. Search words and filter choices stay in this tab.
 window.createCueShelves = function ({
   stage, visible, data, empty, esc, api, poster, makeFallbackPoster, scale, play, open,
-  findChannel, findGap, episodeId, orderedEpisodes, episodeText, seasonText, clock, tags,
+  findChannel, findGap, findRepair, episodeId, orderedEpisodes, episodeText, seasonText, clock, tags,
 }) {
   const labels = {movie:"电影",series:"剧集",documentary:"纪录片",creator:"UP 主"};
   const rows = () => data()?.items || [];
@@ -46,6 +46,10 @@ window.createCueShelves = function ({
     return parentBar(key)+`<header class="lib-header"><h1 tabindex="-1">${esc(title)}</h1></header>`;
   }
   const channel = (term="") => button("channel",icons.channel+"频道找片",term,"ghost btn-sm");
+  const repair = (item,n=0) => {
+    const count=cueSeasons.missing(item,n);
+    return count ? button("repair",`${n?"补本季":"补缺集"} · ${count} 集`,String(n),"secondary btn-sm lib-repair") : "";
+  };
   function numbers(item, seas) {
     const episodes = orderedEpisodes(item).filter(f=>f.season===seas);
     const byId = new Map();
@@ -70,6 +74,13 @@ window.createCueShelves = function ({
       <small>${esc(dots([note,count>1 && count+" 个版本"]))}</small>
       ${progress ? `<i style="width:${progress}%"></i>` : ""}`,f.fid,"lib-episode");
   }
+  function credits(item) {
+    const retry = cueSeasons.incomplete(item) ? item.seasonsBusy ?
+      '<span class="season-empty" role="status">正在匹配分季资料…</span>' :
+      button("refresh-seasons","重试缺失的分季资料") : "";
+    return `<div class="season-sources">${cueSeasons.source(item)}${retry}
+      <span class="season-empty" role="status" data-season-note></span></div>`;
+  }
   function seriesPage(item, mode) {
     const key = shelf(item);
     const episodes = orderedEpisodes(item);
@@ -84,39 +95,36 @@ window.createCueShelves = function ({
     const resume = next && button("episode",icons.play+esc(dots([
       next.progress?.at ? "继续播放" : last && last!==next ? "播放下一集" : "播放",
       seasonText(next.season),episodeText(next)])),next.fid,"primary btn-sm");
+    const cover = item.seasonInfo?.[pick]?.art;
+    const seasonItem = cover ? {...item,art:cover} : item;
+    const fullRating = cueSeasons.rating(item);
+    const localRating = pick>0 ? cueSeasons.rating(item,pick) : "";
     const intro = parentBar(key,item,pick>=0 && seasons.length>1 ? pick : null)+`<section class="lib-intro">
-      <span class="lib-portrait">${img(item,true)}</span><div>
+      <span class="lib-portrait">${img(seasonItem,true)}</span><div>
       <h1 tabindex="-1">${esc(item.title)}</h1>
-      <p class="lib-sub num">${esc(dots([item.year,scale(item),item.rating && "★ "+item.rating]))}</p>
+      <div class="lib-sub num season-summary"><span>${esc(dots([item.year,scale(item)]))}</span>${fullRating}${localRating}</div>
       <p class="lib-sub">${esc(dots([...(item.genres||[]),...(item.languages||[])]))}</p>
       ${synopsis ? `<details><summary>剧情简介</summary><p>${esc(synopsis)}</p></details>` : ""}
       <div class="lib-actions">${resume || ""}${button("tag","编辑标签",item.id)}
         ${item.online ? button("correct",item.matched?"重新匹配":"匹配资料",item.id) : ""}</div></div>
     </section>`;
     if (pick<0) {
-      const tiles = seasons.map(n=>{
-        const group = episodes.filter(f=>f.season===n);
-        const watched = group.filter(f=>f.progress?.done).length;
-        const gaps = item.gaps?.[n]?.length || 0;
-        const note = watched ? `已看 ${watched} / ${group.length} 集` : `${group.length} 集`;
-        return `<a class="lib-season" href="${href(base+"/s"+n)}">
-          <span class="lib-season-num" aria-hidden="true">${n ? String(n).padStart(2,"0") : "SP"}</span>
-          <span><strong>${seasonText(n)}</strong><small>${note}${gaps ? `<span class="lib-gap-count">缺 ${gaps} 集</span>` : ""}</small></span>${chevron}</a>`;
-      }).join("");
-      return intro + `<div class="lib-line"><h2>选择季</h2>${channel(item.title)}</div><div class="lib-seasons">${tiles}</div>`;
+      const tiles = seasons.map(n=>cueSeasons.card(item,n,episodes,esc,poster,{href:href(base+"/s"+n)})).join("");
+      return intro + `<div class="lib-line"><h2>选择季 <small>${cueSeasons.legend(item)}</small></h2>
+        <div class="lib-actions">${repair(item)}${channel(item.title)}</div></div>
+        <div class="season-grid" role="group" aria-label="选择季">${tiles}</div>${credits(item)}`;
     }
     const {episodes:local,byId,ordered,missing} = numbers(item,pick);
     const dropdown = seasons.length>1 ? `<label class="lib-select">
       <select data-lib-filter="season" aria-label="选择季">${seasons.map(n=>
         `<option value="${n}"${n===pick?" selected":""}>${seasonText(n)}</option>`).join("")}</select>${chevron}</label>` : "";
     return intro + `<div class="lib-line"><h2>${seasonText(pick)} <small>${local.length} 集</small></h2>
-      <div class="lib-actions">${dropdown}${channel(item.title+" "+seasonText(pick))}</div></div>
+      <div class="lib-actions">${dropdown}${pick>0?repair(item,pick):""}${channel(item.title+" "+seasonText(pick))}</div></div>
       ${missing.length ? `<p class="lib-sub">网盘未找到第 ${missing.slice(0,10).join("、")} 集${missing.length>10?"等":""}的独立文件。点虚线卡片去频道查找。</p>` : ""}
       <div class="lib-episodes" role="group" aria-label="${seasonText(pick)}选集">
         ${ordered.map(f=>episodeCard(f,byId.get(episodeId(f)),pick)).join("")}
-      </div>`;
+      </div>${credits(item)}`;
   }
-
 
   function fetchSeries(item) {
     dispose();
@@ -127,6 +135,19 @@ window.createCueShelves = function ({
       if (controller !== request || !use()) return;
       selected = detail;
       render();
+      const update = () => {
+        if (controller===request && use() && selected===detail) render();
+      };
+      void cueSeasons.refresh(detail,api,request.signal,update);
+      if (detail.online && detail.matched && !Object.keys(detail.extra || {}).length) {
+        void api("/api/quark/library/item/"+detail.id+"/info",
+          {method:"POST",body:{},signal:request.signal}).then(extra=>{
+            if (controller!==request) return;
+            detail.extra = extra;
+            detail.rating = extra.rating || detail.rating;
+            update();
+          }).catch(()=>{});
+      }
     }).catch(err=>{
       if (request.signal.aborted || !use()) return;
       error = true;
@@ -137,6 +158,8 @@ window.createCueShelves = function ({
     if (!use()) return;
     const before = stage.querySelector(".lib-scroll");
     if (before && path!==null) positions.set(path,before.scrollTop);
+    const focused = before?.contains(document.activeElement) ? document.activeElement : null;
+    const expanded = before?.querySelector("details[open]");
     const prev = path;
     path = route();
     const [key,mode,part] = path.split("/");
@@ -153,6 +176,15 @@ window.createCueShelves = function ({
     stage.innerHTML = `<div class="lib-scroll"><div class="lib-main">${html}</div></div>`;
     const scroller = stage.querySelector(".lib-scroll");
     if (prev!==path) scroller.querySelector("h1")?.focus({preventScroll:true});
+    else {
+      if (expanded && scroller.querySelector("details")) scroller.querySelector("details").open = true;
+      if (focused) {
+        const target = [...scroller.querySelectorAll("a,button,select,summary")].find(el=>
+          el.tagName===focused.tagName && (el.href ? el.href===focused.href :
+          el.dataset.lib===focused.dataset.lib && el.dataset.key===focused.dataset.key));
+        target?.focus({preventScroll:true});
+      }
+    }
     scroller.scrollTop = positions.get(path) || 0;
   }
   function repaint() {
@@ -168,6 +200,7 @@ window.createCueShelves = function ({
     }
     render();
   }
+  cueSeasons.listen(stage);
   stage.addEventListener("error",e=>{
     const item = find(e.target.dataset?.libImg);
     if (!item) return;
@@ -188,6 +221,20 @@ window.createCueShelves = function ({
     const {lib:action,key} = control.dataset;
     switch (action) {
       case "channel": findChannel(key); break;
+      case "refresh-seasons": {
+        if (!selected || !controller) break;
+        control.disabled=true;
+        control.textContent="正在重新匹配…";
+        const request=controller;
+        void cueSeasons.refresh(selected,api,request.signal,message=>{
+          if (!use() || request!==controller) return;
+          render();
+          const note=stage.querySelector("[data-season-note]");
+          if (note) note.textContent=message || (selected.seasonsBusy ? "" : "已核对分季资料");
+        },true);
+        break;
+      }
+      case "repair": if (selected) findRepair(selected, Number(key)); break;
       case "gap": if (selected) findGap(selected,Number(control.dataset.season),Number(key)); break;
       case "correct": void open(key,null,true); break;
       case "tag": tags(selected); break;

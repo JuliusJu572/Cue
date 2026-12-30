@@ -2629,6 +2629,8 @@
     },
     showLibrary: refreshLibrary,
     episodeReady:() => cinema.load(false,true,true),
+    missingShows:() => cinema.missingShows(),
+    showSeries:id => cinema.open(id),
     close:()=>closeDrawer(),
     includeFolder: folder => cinema.includeFolder(folder),
   });

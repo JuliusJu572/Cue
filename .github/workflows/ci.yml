@@ -22,8 +22,10 @@ jobs:
       - run: node --check cinebridge/static/quark-player.js
       - run: node --check cinebridge/static/quark-targets.js
       - run: node --check cinebridge/static/cinema.js
+      - run: node --check cinebridge/static/quark-batch.js
       - run: node --check cinebridge/static/quark-channel.js
       - run: node --check cinebridge/static/quark-deck.js
+      - run: node --check cinebridge/static/quark-seasons.js
       - run: node --check cinebridge/static/shelves.js
       - run: node --test tests/quark-ui.test.cjs
       - run: python scripts/audit_release.py

@@ -4,7 +4,7 @@ import json
 import re
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
@@ -100,6 +100,55 @@ def lookup(query):
             }
         )
     return results
+
+
+def _subject_link(link):
+    # Parse the id, never follow any links (including the search redirect).
+    if link.startswith("https://www.douban.com/link2/?"):
+        link = parse_qs(urlsplit(link).query).get("url", [""])[0]
+    m = re.fullmatch(r"https://movie\.douban\.com/subject/([0-9]{1,16})/?", link)
+    return m[1] if m else ""
+
+
+def parse_series_page(raw):
+    """Bounded public TV search results have both season ids and direct ratings."""
+    soup = BeautifulSoup(raw, "html.parser", from_encoding="utf-8")
+    results = []
+    for block in soup.select(".result")[:20]:
+        heading = block.select_one(".title h3")
+        title = heading and heading.select_one("a[href]")
+        if not title or not re.search(r"\[电视剧\]", heading.get_text(strip=True)):
+            continue
+        sid = _subject_link(title.get("href", ""))
+        cast = block.select_one(".subject-cast")
+        yr = cast and re.search(r"(?:^|/)\s*([12]\d{3})\s*$", cast.get_text(strip=True))
+        pic = block.select_one(".pic a")
+        if not sid or not yr or not pic or _subject_link(pic.get("href", "")) != sid:
+            continue
+        rating = block.select_one(".rating_nums")
+        score = rating.get_text(strip=True) if rating else ""
+        cover = pic.select_one("img[src]")
+        results.append(
+            {
+                "subject": sid,
+                "title": norm(title.get_text(strip=True))[:120],
+                "original": norm(pic.get("title", ""))[:120],
+                "year": int(yr[1]),
+                "rating": score
+                if re.fullmatch(r"\d(?:\.\d)?|10(?:\.0)?", score) and float(score) > 0
+                else "",
+                "cover": safe_poster_url(cover["src"]) if cover else "",
+            }
+        )
+    return results
+
+
+def series_page(title):
+    if not safe_query(title):
+        return []
+    return parse_series_page(
+        _fetch("https://www.douban.com/search", {"cat": "1002", "q": title}, detail=True)
+    )
 
 
 def plain_title(s):
