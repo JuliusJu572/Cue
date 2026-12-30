@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .quark import share_code
 from .quark_episode import Gap, Repair, repair_rank, requested_gaps, requested_item
+from .quark_feed import Pages, trim_pages
 
 KEY = "quark_public_channel_v1"
 MAX_POSTS = 100000
@@ -32,6 +33,7 @@ SUGGESTIONS = "quark_channel_candidates_v1"
 MAX_HTML = 2 * 1024 * 1024
 PAGE_SIZE = 20
 DELAY = 1.25
+INDEX_IDLE_SECONDS = 120
 NAME = r"[A-Za-z][A-Za-z0-9_]{3,31}"
 PUBLIC = re.compile(
     rf"(?:@({NAME})|(?:https://)?t\.me/(?:s/)?({NAME})(?:/[1-9]\d{{0,10}})?/?"
@@ -197,7 +199,12 @@ def parse_page(html, name, before=0):
 
 def _public_client():
     # Only Telegram HTML uses the existing HTTPS proxy. No shared cookie jar.
-    proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or getproxies().get("https")
+    proxy = (
+        os.environ.get("CUE_TELEGRAM_HTTPS_PROXY")
+        or os.environ.get("HTTPS_PROXY")
+        or os.environ.get("https_proxy")
+        or getproxies().get("https")
+    )
     if proxy and urlsplit(proxy).scheme not in ("http", "https"):
         proxy = None
     return httpx.Client(
@@ -250,54 +257,65 @@ class Channel:
         self.error = ""
         self.data = None
         self.posts = {}
+        self.pages = Pages(store, normalized)
+        self.loaded = False
         self.last = 0
 
-    def _ensure(self):
-        if self.data is not None:
-            return
-        encrypted = self.store.get_setting(self.key)
-        if not encrypted:
-            self.data = {}
+    def _ensure(self, *, header=False):
+        if self.loaded:
             return
         try:
-            state = json.loads(self.store.cipher.decrypt(encrypted.encode()))
-            self.posts.clear()
+            if self.data is None:
+                encrypted = self.store.get_setting(self.key)
+                if not encrypted:
+                    self.data = {}
+                    self.loaded = True
+                    return
+                self.data = json.loads(self.store.cipher.decrypt(encrypted.encode()))
+            if header and "count" in self.data and not self.data.get("posts"):
+                return
+            # Older releases have no count or projection. Upgrade one slot
+            # at a time without changing any original message or sync cursor.
+            posts = {}
+            repairs = []
             with self.store.db() as db:
-                for row in db.execute("SELECT value FROM quark_feed WHERE slot=?", (self.key,)):
-                    payload = zlib.decompress(self.store.cipher.decrypt(row[0]))
-                    for post in json.loads(payload):
-                        self._index(post)
-            self.data = state
-            previous = state.pop("posts", None)
+                for block, value, projection in db.execute(
+                    "SELECT block,value,projection FROM quark_feed WHERE slot=?", (self.key,)
+                ):
+                    replacement = self.pages.read(value, projection, posts)
+                    if replacement:
+                        repairs.append((replacement, self.key, block, value))
+            if repairs:
+                with self.store.write_db() as db:
+                    db.executemany(
+                        "UPDATE quark_feed SET projection=? WHERE slot=? AND block=? AND value=?", repairs
+                    )
+            self.posts = posts
+            previous = self.data.pop("posts", None)
             if previous:
-                for post in previous:
-                    self._index(post)
+                self._merge(previous)
                 self.data["limited"] = False
-                self._save(previous)
-        except (InvalidToken, ValueError, zlib.error):
+            if previous or self.data.get("count") != len(self.posts):
+                self._save(previous or ())
+            self.loaded = True
+        except (InvalidToken, ValueError, TypeError, KeyError, zlib.error):
+            self.data = None
             raise ValueError("本机频道索引不可用，请重新添加频道") from None
-
-    def _index(self, post):
-        post["_title"] = normalized(post["title"])
-        post["_text"] = normalized(post["text"] + " " + post["day"])
-        self.posts[post["id"]] = post
 
     def _save(self, changes=()):
         if changes:
-            self.data["oldest"] = self.posts[min(self.posts)]["day"]
-            self.data["latest"] = self.posts[max(self.posts)]["day"]
+            self.data["oldest"] = self.posts[min(self.posts)].day
+            self.data["latest"] = self.posts[max(self.posts)].day
+        self.data["count"] = len(self.posts)
         header = self.store.cipher.encrypt(json.dumps(self.data).encode()).decode()
         batches = []
         for block in {p["id"] // 64 for p in changes}:
-            rows = [
-                {k: v for k, v in self.posts[n].items() if not k.startswith("_")}
-                for n in range(block * 64, block * 64 + 64)
-                if n in self.posts
-            ]
-            blob = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode()
-            batches.append((self.key, block, self.store.cipher.encrypt(zlib.compress(blob, 3))))
+            rows = [self.posts[n].full() for n in range(block * 64, block * 64 + 64) if n in self.posts]
+            batches.append((self.key, block, *self.pages.write(rows, self.posts)))
         with self.store.write_db() as db:
-            db.executemany("INSERT OR REPLACE INTO quark_feed(slot,block,value) VALUES (?,?,?)", batches)
+            db.executemany(
+                "INSERT OR REPLACE INTO quark_feed(slot,block,value,projection) VALUES (?,?,?,?)", batches
+            )
             db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)", (self.key, header))
 
     def stop(self, pause=False):
@@ -315,10 +333,23 @@ class Channel:
             self.stop()
             self.remote.clear()
             self.posts.clear()
+            self.pages.unpack.cache_clear()
+            self.loaded = True
             self.error, self.data, self.last = "", {}, 0
             with self.store.db() as db:
                 db.execute("DELETE FROM settings WHERE key=?", (self.key,))
                 db.execute("DELETE FROM quark_feed WHERE slot=?", (self.key,))
+
+    def release(self):
+        """Release the expandable search cache, preserving headers and explicit previews."""
+        with self.lock:
+            if self.running:
+                return False
+            if self.posts:
+                self.posts.clear()
+                self.pages.unpack.cache_clear()
+                self.loaded = False
+            return True
 
     def _status(self):
         fields = ("name", "anchor", "updated", "limited", "oldest", "latest", "paused")
@@ -326,13 +357,13 @@ class Channel:
             "pending": self.pending if self.running else "",
             "running": self.running,
             "error": self.error,
-            "count": len(self.posts),
+            "count": self.data.get("count", len(self.posts)),
             "more": bool(self.data.get("cursor") or self.data.get("gap")),
         }
 
     def start(self, address="", automatic=False):
         with self.lock:
-            self._ensure()
+            self._ensure(header=True)
             if self.running:
                 if address:
                     raise ValueError("频道正在更新，请稍后更改")
@@ -350,6 +381,7 @@ class Channel:
                 return self._status()
             if not address and not self.data.get("paused") and time.time() - self.last < 10:
                 return self._status()
+            self._ensure()
             self.running = True
             self.pending = name
             self.last = time.time()
@@ -362,11 +394,12 @@ class Channel:
 
     def _merge(self, posts):
         for row in posts:
-            prior = self.posts.get(row["id"], {})
+            existing = self.posts.get(row["id"])
+            prior = existing.full() if existing else {}
             refs = {v["code"]: v["ref"] for v in prior.get("links", [])}
             for link in row["links"]:
                 link["ref"] = refs.get(link["code"], link["ref"])
-            self._index(row)
+            self.posts[row["id"]] = self.pages.transient(row)
 
     def _page(self, token, name, anchor, cursor, posts, older, head):
         if older and cursor and older >= cursor:
@@ -441,7 +474,7 @@ class Channel:
 
     def status(self):
         with self.lock:
-            self._ensure()
+            self._ensure(header=True)
             return self._status()
 
     def rows(self, query="", online=False):
@@ -454,7 +487,7 @@ class Channel:
             now = time.monotonic()
             self.remote = {q: entry for q, entry in self.remote.items() if now - entry[0] < 1800}
             if query in self.remote:
-                return _union(rows, self.remote[query][1]), ""
+                return self._union(rows, self.remote[query][1]), ""
             if not online:
                 return rows, ""
             if now - getattr(self, "requested", -10) < 2:
@@ -467,6 +500,7 @@ class Channel:
         with self.lock:
             if self.data.get("name") != name:
                 return [], ""
+            self._ensure()  # A long network request may outlive an idle cache.
             # Keep public history fetched on demand searchable on the next visit.
             # Never persist the keyword or advance either sync cursor. A newer
             # hit must not raise the cutoff used to detect unseen recent posts.
@@ -482,12 +516,12 @@ class Channel:
             if len(self.remote) >= 20:
                 self.remote.pop(next(iter(self.remote)))
             self.remote[query] = (now, extra)
-            return _union(rows, extra), ""
+            return self._union(rows, extra), ""
 
     def resolve(self, ref):
         with self.lock:
             self._ensure()
-            groups = [self.posts.values()]
+            groups = [(entry.full() for entry in self.posts.values() if ref in entry.refs)]
             groups.extend(rows for when, rows in self.remote.values() if time.monotonic() - when < 1800)
             for group in groups:
                 for row in group:
@@ -496,10 +530,8 @@ class Channel:
                             return "https://pan.quark.cn/s/" + link["code"], link["pwd"]
         return None
 
-
-def _union(rows, extra):
-    seen = {p["id"] for p in rows}
-    return rows + [row for row in extra if row["id"] not in seen]
+    def _union(self, rows, extra):
+        return rows + [self.pages.transient(row) for row in extra if row["id"] not in self.posts]
 
 
 class Search(BaseModel):
@@ -540,15 +572,50 @@ class Channels:
 
     def __init__(self, store):
         self.lock = threading.RLock()
-        with store.db() as db:
+        with store.write_db() as db:
             db.execute(
-                "CREATE TABLE IF NOT EXISTS quark_feed (slot TEXT, block INTEGER, value BLOB NOT NULL, PRIMARY KEY(slot,block))"
+                "CREATE TABLE IF NOT EXISTS quark_feed (slot TEXT, block INTEGER, value BLOB NOT NULL, projection BLOB, PRIMARY KEY(slot,block))"
             )
+            if not any(row[1] == "projection" for row in db.execute("PRAGMA table_info(quark_feed)")):
+                db.execute("ALTER TABLE quark_feed ADD COLUMN projection BLOB")
         self.store = store
         self.direct = {}
         self.verdicts = {}
         self.generation = 0
+        self._timer = None
+        self._deadline = 0
         self.slots = [Channel(store, KEY if not i else f"{KEY}_{i}") for i in range(MAX_SOURCES)]
+
+    def _touch(self):
+        # A single sleeping timer for all slots. Once the cache is empty there
+        # is no polling and no timer. In-flight searches own their page snapshots.
+        with self.lock:
+            self._deadline = time.monotonic() + INDEX_IDLE_SECONDS
+            if self._timer is None:
+                self._arm(INDEX_IDLE_SECONDS)
+
+    def _arm(self, delay):
+        self._timer = threading.Timer(delay, self._expire)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _expire(self):
+        with self.lock:
+            if self._timer is None:
+                return
+            self._timer = None
+            remaining = self._deadline - time.monotonic()
+            if remaining > 0:
+                self._arm(remaining)
+                return
+            released = sum(len(slot.posts) for slot in self.slots)
+            # Visit every slot, even if one is busy.
+            finished = [slot.release() for slot in self.slots]
+            if not all(finished):
+                self._arm(INDEX_IDLE_SECONDS)
+            released -= sum(len(slot.posts) for slot in self.slots)
+        if released >= 4096:
+            trim_pages()
 
     def suggestions(self):
         with self.lock:
@@ -572,8 +639,13 @@ class Channels:
             return {"candidates": items}
 
     def stop(self):
-        for channel in self.slots:
-            channel.stop()
+        with self.lock:
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+            for channel in self.slots:
+                channel.stop()
+                channel.release()
 
     def clear(self, name=""):
         with self.lock:
@@ -588,6 +660,7 @@ class Channels:
                     slot.clear()
 
     def start(self, address="", automatic=False, source=""):
+        self._touch()
         with self.lock:
             if address:
                 name, _ = parse_channel(address)
@@ -609,6 +682,7 @@ class Channels:
             return {"started": True}
 
     def resolve(self, ref):
+        self._touch()
         with self.lock:
             when, code, pwd = self.direct.get(ref, (0, None, None))
             if code and when > time.monotonic():
@@ -634,13 +708,15 @@ class Channels:
 
     def public_post(self, name, number, imported=()):
         """Resolve an exact public permalink, never a neighbouring message."""
+        self._touch()
         previews = self._previews()
         for slot in self.slots:
             with slot.lock:
                 if slot.status().get("name", "").casefold() == name.casefold():
+                    slot._ensure()
                     row = slot.posts.get(number)
                     if row:
-                        return result_row(name, row, imported, previews=previews)
+                        return result_row(name, row.full(), imported, previews=previews)
         with self.lock:
             generation = self.generation
         rows, _ = fetch(name, before=number + 1)
@@ -679,6 +755,7 @@ class Channels:
         )
         alternatives = [terms] + [[term] for term in alternate if term != "".join(terms)]
         other = filtered = transferable = related = 0
+        self._touch()
         previews = self._previews()
         with self.lock:
             info = [(slot, slot.status()) for slot in self.slots]
@@ -705,27 +782,27 @@ class Channels:
         for (_, src), (posts, error) in zip(selected, pages, strict=True):
             if error:
                 errors.append(src["name"] + " · " + error)
-            for post in posts:
-                if request.before and post["id"] >= request.before:
+            for entry in posts:
+                if request.before and entry.number >= request.before:
                     continue
-                if request.anchor and src.get("anchor") and post["id"] >= src["anchor"]:
+                if request.anchor and src.get("anchor") and entry.number >= src["anchor"]:
                     continue
                 if not terms and not targets:
-                    if post["links"]:
+                    if entry.refs:
                         transferable += 1
                     elif request.only:
                         filtered += 1
                         continue
-                    results.append((0, post["day"], post["id"], src["name"], post, "", ()))
+                    results.append((0, entry.day, entry.number, src["name"], entry, "", ()))
                     continue
-                title = post.get("_title") or normalized(post["title"])
-                text = post.get("_text") or normalized(post["text"] + " " + post["day"])
                 if len(alternatives) == 1 and len(terms) == 1:
-                    words = terms if terms[0] in text or terms[0] in title else None
+                    words = terms if terms[0] in entry.terms else None
                 else:
-                    words = next((a for a in alternatives if all(w in text or w in title for w in a)), None)
+                    words = next((a for a in alternatives if all(w in entry.terms for w in a)), None)
                 if words is None:
                     continue
+                post = entry.full()
+                title = entry.terms.partition(" ")[0]
                 label_hits = []
                 if words and len(post["links"]) > 1:
                     label_hits = [
@@ -783,12 +860,12 @@ class Channels:
                             score += 2
                         elif all(v is False for v in statuses):
                             score -= 6
-                results.append((score, post["day"], post["id"], src["name"], post, hint, label_hits))
+                results.append((score, entry.day, entry.number, src["name"], entry, hint, label_hits))
         start = (request.page - 1) * PAGE_SIZE
         first = heapq.nlargest(start + PAGE_SIZE, results, key=lambda p: p[:3])
         items = [
-            result_row(name, post, imported, query, hint, hits, previews)
-            for _, _, _, name, post, hint, hits in first[start:]
+            result_row(name, entry.full(), imported, query, hint, hits, previews)
+            for _, _, _, name, entry, hint, hits in first[start:]
         ]
         return {
             "sources": sources,

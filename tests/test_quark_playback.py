@@ -193,3 +193,41 @@ def test_slow_scan_does_not_block_playback_or_revive_login(pair, monkeypatch, ac
         assert not lib.read()
     else:
         assert lib.read()["cookies"]["key"] == "late"
+
+
+def test_select_muxed_playlist_over_video_only_fmp4(pair, monkeypatch):
+    c, p = pair
+    login(c, p)
+    seen = []
+
+    def provider(req):
+        seen.append(req.url.path)
+        if req.url.path.endswith("/file/v2/play"):
+            body = json.loads(req.content)
+            assert "m3u8" in body["supports"].split(",")
+            assert "fmp4_av" not in body["supports"].split(",")
+            return reply(
+                {
+                    "video_list": [
+                        variant(
+                            810,
+                            "m3u8",
+                            hls_type="fmp4_av",
+                            url="https://video.quark.cn/only-video",
+                            audio_url="https://video.quark.cn/private-audio",
+                        ),
+                        variant(810, "m3u8", hls_type="none"),
+                        variant(540, "m3u8"),
+                    ]
+                }
+            )
+        assert req.url.path == "/v810"
+        return httpx.Response(200, content=SAMPLE)
+
+    monkeypatch.setattr(quark, "transport", lambda: httpx.MockTransport(provider))
+    r = c.post("/api/quark/play", json={"fid": "vid1"})
+    assert r.is_success and "private-audio" not in r.text and "quark.cn" not in r.text
+    stream = r.json()
+    assert stream["height"] == 810 and len(stream["qualities"]) == 2
+    assert c.get(stream["url"]).text.startswith("#EXTM3U")
+    assert len(seen) == 2

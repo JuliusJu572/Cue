@@ -467,3 +467,57 @@ test("a closed batch drawer can reopen the last receipt without resubmitting",as
   assert.equal(requests.some(r=>r.key==="share/batch"||r.key==="share/save"),false);
   drawer.stop();
 });
+
+function destinationSheet({native=true, hash="a".repeat(40)}={}) {
+  const handlers = {}, posted = [], copied = [], requests = [];
+  const button = {dataset:{targetAction:native?"quark":"copy"}, isConnected:true, textContent:"继续"};
+  const slot = {isConnected:true, innerHTML:""}, info = {isConnected:true, textContent:""};
+  const root = {
+    addEventListener(name, fn) { handlers[name] = fn; },
+    querySelector: id => ({"#q-destinations":slot, "#destination-error":info})[id],
+    querySelectorAll: () => [button],
+  };
+  const cueQuark = {async postMessage(value) { posted.push(value); return {status:"opened"}; }};
+  const window = native ? {webkit:{messageHandlers:{cueQuark}}} : {};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../cinebridge/static/quark-targets.js"),"utf8"), {window});
+  const magnet = "magnet:?xt=urn:btih:" + hash + "&dn=Demo";
+  const sheet = window.createCueTargets({
+    root, esc:String, open(){}, data:()=>({quark_connected:true}),
+    async api(url) { requests.push(url); return {desktop:false,nas:false}; },
+    async resolveMagnet(id) { assert.equal(id,"sample"); return magnet; },
+    extractMagnetHash(value) { assert.equal(value,magnet); return hash; },
+    copy(value) { copied.push(value); },
+  });
+  return {slot,info,posted,copied,requests,magnet,button,
+    choose: () => sheet.choose({id:"sample",title:"Demo"},2020),
+    click: isTrusted => handlers.click({target:{closest:()=>button},isTrusted})};
+}
+
+test("Mac hand-off requires a user click and only sends a canonical ID to the native client",async()=>{
+  const d = destinationSheet();
+  await d.choose();
+  assert.match(d.slot.innerHTML,/用夸克下载/);
+  await d.click(false);
+  assert.deepEqual(d.posted,[]);
+  await d.click(true);
+  assert.deepEqual(d.posted,["a".repeat(40)]);
+  assert.deepEqual(d.requests,["/api/quark/targets"]);
+  assert.match(d.slot.innerHTML,/已交给夸克客户端/);
+  assert.equal(d.button.disabled,false);
+  const invalid = destinationSheet({hash:"a".repeat(40)+"&dn=Demo"});
+  await invalid.choose();
+  await invalid.click(true);
+  assert.match(invalid.info.textContent,/缺少有效磁力/);
+  assert.deepEqual(invalid.posted,[]);
+});
+
+test("browser without a native bridge keeps the existing copy-only Quark option",async()=>{
+  const d = destinationSheet({native:false});
+  await d.choose();
+  assert.match(d.slot.innerHTML,/复制给夸克/);
+  assert.doesNotMatch(d.slot.innerHTML,/用夸克下载/);
+  await d.click(true);
+  assert.deepEqual(d.copied,[d.magnet]);
+  assert.deepEqual(d.requests,["/api/quark/targets"]);
+  assert.deepEqual(d.posted,[]);
+});

@@ -401,7 +401,9 @@ class Quark:
             body={
                 "fid": fid,
                 "resolutions": "low,normal,high,super,2k,4k",
-                "supports": "fmp4_av,m3u8,dolby_vision",
+                # fmp4_av can return a video-only MP4 plus a separate audio
+                # URL even when format says m3u8. Request muxed renditions.
+                "supports": "m3u8,dolby_vision",
             },
             error="当前账号无法预览此视频，请在夸克客户端查看",
         )
@@ -415,6 +417,8 @@ class Quark:
                 continue
             url = info.get("url")
             if not isinstance(url, str) or len(url) > 8192 or not _valid_url(url):
+                continue
+            if str(info.get("hls_type", "")).lower() == "fmp4_av":
                 continue
             formats = {s.strip() for s in str(info.get("format", "")).lower().split(",")}
             codec = str(info.get("codec", "")).lower()

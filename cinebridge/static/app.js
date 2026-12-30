@@ -2651,7 +2651,7 @@
   const targets = window.createCueTargets({
     root:dialogContent, api, esc, open:html => openSettingsDialog({custom:html}),
     close:closeDialog, data:() => state.data, reload:() => loadState({silent:true}),
-    showToast, resolveMagnet:resolveResourceMagnet, copy:copySyncNow,
+    showToast, resolveMagnet:resolveResourceMagnet, extractMagnetHash, copy:copySyncNow,
     library:refreshLibrary, quark:openQuark, backToSettings:() => openSettingsDialog(),
   });
 
@@ -5412,12 +5412,36 @@ volumes:
         </div>
       `;
     }
-    state.pollTimer = setInterval(() => {
-      if (document.hidden) return;
-      loadState({ silent: true }).catch(() => {});
-      if (inLibrary()) void cinema.load();
-    }, 6000);
+    // An idle local library does not need to poll both APIs every six seconds.
+    // The scanner, player, QR login and transfers have their own progress events.
+    let polling = false;
+    function schedule() {
+      clearTimeout(state.pollTimer);
+      if (document.hidden || polling) return;
+      const d = state.data;
+      const idle = inLibrary() && !d?.douban?.id && !d?.has_115 && !state.qr &&
+        !d?.tasks?.some(t => ["queued","submitting","submitted","downloading","downloaded"].includes(t.status));
+      state.pollTimer = setTimeout(poll, idle ? 30000 : 6000);
+    }
+    async function poll() {
+      if (document.hidden || polling) return;
+      polling = true;
+      try {
+        await Promise.allSettled([loadState({silent:true}), inLibrary() && cinema.load()]);
+      } finally {
+        polling = false;
+        schedule();
+      }
+    }
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) clearTimeout(state.pollTimer);
+      else void poll();
+    });
+    schedule();
   }
 
+  // The Mac window awaits outstanding playback writes before closing WebKit.
+  // This callback only releases the player. Shutdown is a native control.
+  window.cuePrepareToQuit = () => cinema.finishPlayback();
   boot();
 })();

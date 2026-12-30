@@ -2,8 +2,9 @@
 
 // An explicit, per-result destination. No changes to the default 115 queue.
 window.createCueTargets = function ({root, api, esc, open, close, data, reload, showToast,
-  resolveMagnet, copy, library, quark, backToSettings}) {
+  resolveMagnet, extractMagnetHash, copy, library, quark, backToSettings}) {
   const path = "/api/quark/targets";
+  const macClient = window.webkit?.messageHandlers?.cueQuark;
   const error = err => err.isHttpError && err.status !== 422 ? err.message : "请求未完成，请检查连接";
   const find = selector => root.querySelector(selector);
   const heading = title => `<div class="dialog-head">
@@ -78,10 +79,11 @@ window.createCueTargets = function ({root, api, esc, open, close, data, reload, 
     try {
       const status = await api(path);
       if (!slot.isConnected || owner !== selected) return;
-      slot.innerHTML = row("夸克网盘",status.desktop
+      const desktop = status.desktop || macClient;
+      slot.innerHTML = row("夸克网盘",desktop
         ? "交给本机夸克。在客户端核对文件、选择网盘目录并确认下载。"
         : "复制链接后，打开夸克「传输 → BT/磁力链下载」，粘贴并确认保存位置。",
-        status.desktop ? action("quark","用夸克下载","primary btn-sm") : action("copy","复制给夸克")) +
+        desktop ? action("quark","用夸克下载","primary btn-sm") : action("copy","复制给夸克")) +
         row("NAS · qBittorrent",status.nas ? `保存到 ${status.path || "下载器的默认目录"}` : "先连接家中运行的 qBittorrent。",
           status.nas ? action("nas","提交到 NAS") : action("connect","连接 NAS")) +
         (data().has_115 ? row("115 网盘","使用现有 115 入库任务和保存目录。",action("115","存 115")) : "");
@@ -165,7 +167,25 @@ window.createCueTargets = function ({root, api, esc, open, close, data, reload, 
         if (slot.isConnected) slot.innerHTML = row("已提交到 115","打开列表与任务查看进度。","");
         return;
       }
-      const result = await api(path+"/send",{method:"POST",body:{target:key,resource_id,confirm:true}});
+      let result;
+      if (key === "quark" && macClient) {
+        // The guest cannot open macOS apps. Only hand off a canonical v1 ID
+        // after the user's click, never a path, tracker URL or command.
+        if (!event.isTrusted) return;
+        const hash = extractMagnetHash(await resolveMagnet(resource_id));
+        if (!slot.isConnected || owner !== selected) return;
+        if (!/^[a-f0-9]{40}$/.test(hash)) {
+          info.textContent = "片源缺少有效磁力，请换一个版本。";
+          return;
+        }
+        try { result = await macClient.postMessage(hash); }
+        catch {
+          info.textContent = "无法打开夸克，请复制磁力到夸克客户端。";
+          return;
+        }
+      } else {
+        result = await api(path+"/send",{method:"POST",body:{target:key,resource_id,confirm:true}});
+      }
       if (!slot.isConnected || owner !== selected) return;
       if (key === "quark") {
         const title = result.status === "recent" ? "刚刚已交给夸克" : "已交给夸克客户端";

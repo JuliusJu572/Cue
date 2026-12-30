@@ -419,3 +419,89 @@ def test_digest_matches_correct_season_even_if_a_different_season_comes_first(pa
     shares = info["items"][0]["shares"]
     assert [s["matched"] for s in shares] == [True, True, False]
     assert "exact123" in ch.resolve(shares[0]["ref"])[0]
+
+
+def test_compact_pages_legacy_upgrade_lazy_open_and_idle_reload(pair, monkeypatch):
+    client, drive = pair
+    login(client, drive)
+    ch = client.app.state.quark.channel
+    monkeypatch.setattr(feed, "fetch", lambda name, *a, **kw: page([1, 2, 70, 259], name))
+    ch.start("@" + NAME)
+    done(ch.slots[0])
+    expected = ch.search(feed.Search(query="合成纪录"))
+    original = expected["items"][0]["shares"][0]["ref"]
+    ch.stop()
+    store = ch.store
+    # Simulate an existing database created before the derived search column.
+    with store.write_db() as db:
+        db.execute("ALTER TABLE quark_feed DROP COLUMN projection")
+        raw = db.execute("SELECT value FROM settings WHERE key=?", (feed.KEY,)).fetchone()[0]
+        header = feed.json.loads(store.cipher.decrypt(raw.encode()))
+        del header["count"]
+        db.execute(
+            "UPDATE settings SET value=? WHERE key=?",
+            (store.cipher.encrypt(feed.json.dumps(header).encode()).decode(), feed.KEY),
+        )
+    upgraded = feed.Channels(store)
+    assert upgraded.search(feed.Search(query="合成纪录")) == expected
+    upgraded.stop()
+    with store.db() as db:
+        projections = [r[0] for r in db.execute("SELECT projection FROM quark_feed")]
+        assert len(projections) == 3
+        assert all(x and b"abcdef012345" not in x and original.encode() not in x for x in projections)
+
+    restored = feed.Channels(store)
+    slot = restored.slots[0]
+    assert slot.status()["count"] == 4
+    assert not slot.posts and not slot.loaded
+    assert restored.search(feed.Search(query="合成纪录")) == expected
+    assert len(slot.posts) == 4
+    with restored.lock:
+        restored._timer.cancel()
+        restored._deadline = 0
+        restored._expire()
+    assert restored._timer is None and not slot.posts
+    assert slot.status()["count"] == 4 and not slot.loaded
+    assert restored.public_post(NAME, 259)["shares"][0]["ref"] == original
+    assert restored.resolve(original)[1] == "Ab12"
+    restored.stop()
+
+
+def test_projection_repair_and_channel_forget(pair, monkeypatch):
+    client, drive = pair
+    login(client, drive)
+    ch = client.app.state.quark.channel
+    monkeypatch.setattr(feed, "fetch", lambda name, *a, **kw: page([1, 2, 129], name))
+    ch.start("@" + NAME)
+    done(ch.slots[0])
+    expected = ch.search(feed.Search(query="合成纪录"))
+    ch.stop()
+    with ch.store.write_db() as db:
+        db.execute("UPDATE quark_feed SET projection=? WHERE block=0", (b"damaged",))
+        db.execute("UPDATE quark_feed SET projection=NULL WHERE block=2")
+    assert ch.search(feed.Search(query="合成纪录")) == expected
+    with ch.store.db() as db:
+        assert all(len(row[0]) > 50 for row in db.execute("SELECT projection FROM quark_feed"))
+    ch.clear(NAME)
+    assert not ch.slots[0].posts and not ch.slots[0].pages.unpack.cache_info().currsize
+    with ch.store.db() as db:
+        assert db.execute("SELECT count(*) FROM quark_feed").fetchone()[0] == 0
+    ch.stop()
+
+
+def test_inflight_synced_page_keeps_snapshot_when_idle(pair, monkeypatch):
+    client, drive = pair
+    login(client, drive)
+    ch = client.app.state.quark.channel
+    monkeypatch.setattr(feed, "fetch", lambda name, *a, **kw: page([2, 5], name))
+    ch.start("@" + NAME)
+    done(ch.slots[0])
+    slot = ch.slots[0]
+    rows, _ = slot.rows()
+    slot.running = True
+    assert not slot.release() and len(slot.posts) == 2
+    slot.running = False
+    assert slot.release() and not slot.posts
+    assert rows[0].full()["id"] == rows[0].number
+    assert ch.search(feed.Search(query="第 5 期"))["total"] == 1
+    ch.stop()

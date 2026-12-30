@@ -671,6 +671,7 @@ window.createCueCinema = function ({
     void fetchInfo(owner);
   }
 
+  const pendingSaves = new Set();
   function remember(finished = false) {
     const p = player;
     if (!p?.started || p.ended) return;
@@ -683,9 +684,16 @@ window.createCueCinema = function ({
     file.progress = {at:finished ? 0 : seconds, duration, done:finished, updated:Date.now()/1000};
     const summary = items().find(i => i.id === item.id);
     if (summary) summary.last = file.progress.updated;
-    void api(`/api/quark/${pathFor(item)}/progress`, {
+    const save = api(`/api/quark/${pathFor(item)}/progress`, {
       method:"POST", body:{fid:file.fid, seconds, duration, done:finished}, keepalive:true,
     }).catch(() => {});
+    pendingSaves.add(save);
+    save.finally(() => pendingSaves.delete(save));
+  }
+
+  async function finishPlayback() {
+    releasePlayer();
+    await Promise.allSettled([...pendingSaves]);
   }
 
   function releasePlayer() {
@@ -1103,5 +1111,5 @@ window.createCueCinema = function ({
     if (!data && !disconnected) await load(false,false,true);
     return items().filter(i=>i.missing>0).sort((a,b)=>a.title.localeCompare(b.title,"zh-CN"));
   }
-  return {shelves,load,find,search,missingShows,includeFolder,openCard,prepare,position:deck.index,focus:deck.focus,deck:() => cards, label, tone, filters, updateFilters, stageLabel, empty, list, open, stop, back, manage, authChanged};
+  return {finishPlayback,shelves,load,find,search,missingShows,includeFolder,openCard,prepare,position:deck.index,focus:deck.focus,deck:() => cards, label, tone, filters, updateFilters, stageLabel, empty, list, open, stop, back, manage, authChanged};
 };

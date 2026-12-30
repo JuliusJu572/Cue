@@ -13,6 +13,8 @@
 
 ## 启动这个 Fork
 
+**Apple 芯片 Mac** 可选用[按需启动的 Docker 应用版](./packaging/macos/docker/README.md)。从「应用程序」打开 Cue 即可进入片库，点「退出 Cue」或按 ⌘Q 同时停止容器和专用虚拟机。默认不开机自启。以下为跨平台 Python 版。
+
 在看电影的电脑上准备 Python 3.11 或更高版本。可以[下载本分支源码](https://github.com/JuliusJu572/Cue/archive/refs/heads/main.zip)并解压，也可以直接克隆。
 
 ```sh
