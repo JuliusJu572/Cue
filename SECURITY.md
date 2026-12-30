@@ -6,7 +6,11 @@ Cue is a single-user local media automation service designed for self-hosted per
 - Local write endpoints validate same-origin headers (`Origin` and `Sec-Fetch-Site`); cross-site and cross-port browser mutations are rejected.
 - Do not expose a personal Cue instance directly to the public internet without an external authentication gateway.
 - Third-party credentials (such as 115 session cookies or custom source tokens) are encrypted on disk in your local data directory; encryption is not protection against a compromised host.
-- Cue does not host, store, or distribute any audio/video media files or collect user telemetry.
+- The Quark edition relays authorized media streams to the local browser on demand. Catalog scans store metadata and artwork. The service does not build a local copy of the video library or collect telemetry.
+- The Quark and NAS controls require a direct loopback request. A local reverse proxy can defeat this boundary if it masks the original client and Host. Do not publish these routes or share the local service on an untrusted machine.
+- Keep private databases, the master key, encrypted move journals and channel lists out of bug reports. Quark sign-out clears the local account cache. Disconnect qBittorrent separately.
+- Online title matching sends sanitized search terms and public identifiers to metadata providers. Public Telegram sync contacts the channels you choose. Keyword search is local by default. Explicit online lookup transmits the query to Telegram.
+- Confirm the destination and filenames before saving a share or submitting a download. Use only trusted local network addresses for qBittorrent and prefer HTTPS.
 - Arbitrary source URLs are an administrator capability, including LAN addresses. Do not expose this interface to untrusted users; this is not an SSRF-isolated sandbox.
 - Sources may contain untrusted resource names. The UI escapes dynamic text and enforces a strict Content Security Policy.
 - Credentials are redacted from API connection responses, error details, diagnostics exports, and normal logs.

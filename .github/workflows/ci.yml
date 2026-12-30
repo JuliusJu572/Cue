@@ -15,8 +15,16 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: pip install -r requirements.lock && pip install -e '.[dev]'
       - run: pytest -q
-      - run: ruff check cinebridge tests
+      - run: ruff check cinebridge tests scripts/start_quark.py
       - run: node --check cinebridge/static/app.js
+      - run: node --check cinebridge/static/quark.js
+      - run: node --check cinebridge/static/quark-player.js
+      - run: node --check cinebridge/static/quark-targets.js
+      - run: node --check cinebridge/static/cinema.js
+      - run: node --check cinebridge/static/quark-channel.js
+      - run: node --check cinebridge/static/quark-deck.js
+      - run: node --check cinebridge/static/shelves.js
+      - run: node --test tests/quark-ui.test.cjs
       - run: python scripts/audit_release.py
   container:
     runs-on: ubuntu-latest

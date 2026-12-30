@@ -51,6 +51,8 @@ from .core import (
 )
 from .engine import DEFAULT_PUBLIC_GATEWAY, DRIVE_KINDS, Engine
 from .p115 import P115Direct, qr_image, qr_poll, qr_start
+from .quark_routes import SESSION_KEY, attach_quark, is_local
+from .quark_targets import NAS_KEY
 
 
 class DemoModeBlocked(Exception):
@@ -530,6 +532,7 @@ def create_app(
             thread = threading.Thread(target=engine.run, daemon=True, name="cinebridge-worker")
             thread.start()
         yield
+        app.state.quark.close()
         engine.stop()
         if thread:
             thread.join(timeout=3)
@@ -540,6 +543,7 @@ def create_app(
         title="Cue", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
     )
     app.state.store, app.state.engine = store, engine
+    app.state.quark = attach_quark(app, store, _guard_demo)
     auth_guard_lock = threading.Lock()
     auth_failures: dict[str, dict[str, float | int]] = {}
     app.state.auth_failures = auth_failures
@@ -804,7 +808,7 @@ def create_app(
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
         )
         req_p = request.url.path
         if (req_p.startswith("/api/posters/") or req_p.startswith("/static/posters/")) and response.status_code == 200:
@@ -1326,6 +1330,9 @@ def create_app(
             "mode": mode or ("115" if drive else "magnet"),
             "setup_done": setup_done,
             "has_115": bool(drive),
+            "quark_available": is_local(request),
+            "quark_connected": is_local(request) and bool(store.get_setting(SESSION_KEY)),
+            "nas_ready": is_local(request) and bool(store.get_setting(NAS_KEY)),
             "has_source": has_source,
             "drive": drive,
             "sources": sources,

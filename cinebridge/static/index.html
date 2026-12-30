@@ -7,7 +7,10 @@
     <title>Cue · 想看电影？Cue 一下就好</title>
     <meta name="application-name" content="Cue" />
     <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="/static/style.css?v=2.1.0" />
+    <link rel="stylesheet" href="/static/style.css?v=2.1.0-quark22" />
+    <link rel="stylesheet" href="/static/quark.css?v=22" />
+    <link rel="stylesheet" href="/static/shelves.css?v=22" />
+    <link rel="stylesheet" href="/static/cinema.css?v=22" />
   </head>
   <body>
     <canvas id="ambient-canvas" class="ambient-canvas" aria-hidden="true"></canvas>
@@ -51,6 +54,14 @@
             <circle cx="8.6" cy="8.6" r="5.5" />
             <path d="m13 13 4 4" />
           </svg>
+          <label class="q-scope" hidden>
+            <select aria-label="搜索范围" id="search-scope">
+              <option value="public">片源</option>
+              <option value="quark">夸克</option>
+              <option value="channel">频道</option>
+            </select>
+            <svg class="q-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </label>
           <input
             id="search-input"
             class="dock-search-input"
@@ -89,11 +100,18 @@
               <span>我的片单</span>
               <span class="dock-count num" id="mine-count" hidden>0</span>
             </button>
+            <button type="button" role="tab" id="tab-library" class="dock-link"
+                    aria-selected="false" data-action="switch-deck" data-deck="library" hidden>影视库</button>
           </div>
 
           <div class="dock-sep dock-sep-sub" aria-hidden="true"></div>
 
           <div class="dock-actions">
+            <button type="button" class="dock-link" id="open-quark" data-action="open-quark" hidden
+                    aria-label="夸克网盘" title="浏览夸克网盘或转存分享">
+              <svg class="q-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M6.5 18a4.5 4.5 0 1 1 .2-9A6 6 0 0 1 18 10a4 4 0 0 1 0 8Z"/></svg>
+              <span>夸克<span class="q-long">网盘</span></span>
+            </button>
             <button
               type="button"
               class="dock-link"
@@ -126,6 +144,13 @@
     </div>
 
     <div id="announcer" class="sr-only" aria-live="polite"></div>
-    <script src="/static/app.js?v=2.1.0" defer></script>
+    <script src="/static/quark-player.js?v=22" defer></script>
+    <script src="/static/quark-targets.js?v=22" defer></script>
+    <script src="/static/quark-channel.js?v=22" defer></script>
+    <script src="/static/quark.js?v=22" defer></script>
+    <script src="/static/quark-deck.js?v=22" defer></script>
+    <script src="/static/shelves.js?v=22" defer></script>
+    <script src="/static/cinema.js?v=22" defer></script>
+    <script src="/static/app.js?v=2.1.0-quark22" defer></script>
   </body>
 </html>

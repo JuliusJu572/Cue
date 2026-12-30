@@ -6,12 +6,70 @@
   const dockWrap = $("#dock-wrap");
   const tabFeatured = $("#tab-featured");
   const tabMine = $("#tab-mine");
+  const tabLibrary = $("#tab-library");
   const mineCountEl = $("#mine-count");
   const openSheetBtn = $("#open-sheet-btn");
   const openSheetLabel = $("#open-sheet-label");
   const searchForm = $("#search-form");
   const searchInput = $("#search-input");
   const searchClear = $("#search-clear");
+  const scope = $("#search-scope");
+  const publicPlaceholder = searchInput.placeholder;
+  try {
+    const saved = localStorage.getItem("cue-search-scope");
+    if (["quark","channel"].includes(saved)) scope.value = saved;
+  } catch { /* 浏览器可禁用本地存储 */ }
+
+  function inLibrary() {
+    return state.view === "home" && state.deck === "library" && Boolean(state.data?.quark_available);
+  }
+
+  const libraryHash = () => /^#library(?:\/|$)/.test(location.hash);
+
+  function privateSearch() {
+    return state.data?.quark_connected && (scope.value === "quark" || scope.value === "channel");
+  }
+
+  function updateWhisper(index, total) {
+    const whisper = $("#stage-whisper");
+    if (whisper && total > 0) {
+      const title = inLibrary()
+        ? (cinema.deck()[index]?.kind === "collection" ? "点击中心海报展开合集" :
+          cinema.deck()[index]?.section === "creator" ? "点击中心海报选期" :
+          cinema.deck()[index]?.kind === "series" ? "点击中心海报选集" : "点击中心海报播放")
+        : privateSearch() && scope.value === "channel" ? "点击中心海报搜频道" : privateSearch() ? "点击中心海报搜夸克网盘" : "点击中心海报搜 4K 片源";
+      whisper.textContent = `${title}  ·  ${index + 1} / ${total}`;
+    }
+  }
+
+  function updateScope() {
+    const publicNotice = $(".hero-notice-btn");
+    if (publicNotice) publicNotice.hidden = Boolean(privateSearch());
+    scope.parentElement.hidden = !state.data?.quark_connected || inLibrary();
+    if (inLibrary()) {
+      searchInput.placeholder = "搜索片名、导演、标签或单期标题";
+      searchInput.setAttribute("aria-label", "搜索夸克影视库");
+      return;
+    }
+    scope.parentElement.classList.toggle("active", Boolean(privateSearch()));
+    const hint = scope.value === "channel" ? "搜索频道消息" : "搜索我的夸克网盘";
+    searchInput.placeholder = privateSearch() ? hint : publicPlaceholder;
+    searchInput.setAttribute("aria-label", privateSearch() ? hint : "搜索电影或剧集");
+  }
+
+  scope.addEventListener("change", () => {
+    try { localStorage.setItem("cue-search-scope", scope.value); } catch { /* 仅当前页生效 */ }
+    if (state.drawerMode) closeDrawer();
+    // Do not carry a personal filename into the public gateway.
+    searchInput.value = "";
+    state.searchFilledFromCard = false;
+    syncSearchInputDecor();
+    updateScope();
+    const hero = $("#hero-sub");
+    if (hero) hero.textContent = computeHeroSubtitle();
+    updateWhisper(state.phys.activeCenterIdx, state.phys.activeDeckLen);
+    searchInput.focus();
+  });
   const drawerBackdrop = $("#drawer-backdrop");
   const drawerContent = $("#drawer-content");
   const dialogEl = $("#dialog");
@@ -270,10 +328,11 @@
   const state = {
     data: null,
     view: "home", // "home" | "setup"
-    deck: "featured", // "featured" | "mine"
+    deck: "featured", // "featured" | "mine" | "library"
     savedPosByDeck: {
       featured: 0, // len >= 8 默认停在第 1 张 (index 0 -> 显示 1 / 8)
       mine: 0,
+      library: 0,
     },
     mineInitialized: false,
     lastMineLen: -1,
@@ -1029,6 +1088,7 @@
       method: options.method || "GET",
       headers: { Accept: "application/json", "X-Cue-Request": "1" },
     };
+    if (options.keepalive) init.keepalive = true;
     if (options.signal) {
       init.signal = options.signal;
     }
@@ -1221,6 +1281,11 @@
       restoreSheetFromSearch({ fromPopstate: true });
       return;
     }
+    if ((state.drawerMode === "quark" && quarkLibrary.back()) || (state.drawerMode === "cinema" && cinema.back())) {
+      state.overlayDepth = 0;
+      pushOverlayHistory(1);
+      return;
+    }
     if (state.drawerMode) {
       state.overlayDepth = 0;
       closeDrawer({ fromPopstate: true });
@@ -1317,7 +1382,7 @@
       .join("|");
     const srcs = (data.sources || []).map((s) => `${s.id}:${s.enabled}`).join(",");
     const remoteFlag = `${Boolean(data.remote_password_enabled)}:${Boolean(data.is_external_request)}:${data.lan_url || ""}`;
-    return `${data.mode}|${data.has_source}|${data.setup_done}|${remoteFlag}|${drive}|${douban}|${srcs}|${tasks}|${wl}`;
+    return `${data.quark_connected}|${data.nas_ready}|${data.mode}|${data.has_source}|${data.setup_done}|${remoteFlag}|${drive}|${douban}|${srcs}|${tasks}|${wl}`;
   }
 
   /* ---------- 数据源构建（4K 精选 & 我的片单） ---------- */
@@ -1512,10 +1577,11 @@
   }
 
   function activeDeckKey() {
-    return state.deck === "mine" ? "mine" : "featured";
+    return inLibrary() ? "library" : state.deck === "mine" ? "mine" : "featured";
   }
 
   function currentDeckItems() {
+    if (inLibrary()) return cinema.deck();
     return activeDeckKey() === "mine" ? buildMineDeck() : buildFeaturedDeck();
   }
 
@@ -1535,9 +1601,18 @@
     document.body.classList.toggle("view-setup", !isHome);
     document.body.classList.toggle("is-demo", Boolean(d.demo_mode));
     dockWrap.hidden = !isHome;
+    $("#open-quark").hidden = !d.quark_connected;
+    tabLibrary.hidden = !d.quark_connected && !inLibrary();
+    document.body.classList.toggle("view-library", inLibrary());
+    updateScope();
 
     if (state.view === "setup") {
       modePill.hidden = true;
+    } else if (inLibrary()) {
+      modePill.hidden = false;
+      modeLabel.textContent = cinema.label();
+      modeDot.className = "status-dot " + cinema.tone();
+      modePill.title = "管理夸克影视库 · 扫描目录与在线匹配";
     } else if (d.demo_mode) {
       modePill.hidden = false;
       modeDot.className = "status-dot blue";
@@ -1603,7 +1678,10 @@
     }
 
     if (openSheetLabel && openSheetBtn) {
-      if (d.mode === "115") {
+      if (inLibrary()) {
+        openSheetLabel.textContent = "列表";
+        openSheetBtn.title = "浏览影视库列表、最近播放和待匹配影片";
+      } else if (d.mode === "115") {
         openSheetLabel.textContent = "列表 / 任务";
         openSheetBtn.title = "查看豆瓣想看列表与 115 入库任务";
       } else {
@@ -1615,13 +1693,18 @@
     const isFeatured = activeDeckKey() === "featured";
     tabFeatured.classList.toggle("active", isFeatured);
     tabFeatured.setAttribute("aria-selected", String(isFeatured));
-    tabMine.classList.toggle("active", !isFeatured);
-    tabMine.setAttribute("aria-selected", String(!isFeatured));
+    const isMine = activeDeckKey() === "mine";
+    tabMine.classList.toggle("active", isMine);
+    tabMine.setAttribute("aria-selected", String(isMine));
+    tabLibrary.classList.toggle("active", inLibrary());
+    tabLibrary.setAttribute("aria-selected", String(inLibrary()));
   }
 
   function computeHeroSubtitle() {
     const d = state.data;
     if (!d) return "";
+    if (privateSearch() && scope.value === "channel") return "搜索公开频道中的片名、UP 主或单期标题";
+    if (privateSearch()) return "点海报或输入片名，只在你的夸克网盘中查找";
     if (activeDeckKey() === "mine") {
       const wl = d.watchlist || [];
       const wlCount = wl.length;
@@ -1659,6 +1742,39 @@
 
   /* ---------- 120Hz 连续浮点弹簧 + 三段式出场编舞引擎 ---------- */
 
+  // Reuse the same Cover Flow image and ambient color sampler. Collections
+  // add in-card artwork only, never more tracks or additional physics.
+  function patchCollection(el,item) {
+    $(".cine-montage",el)?.remove();
+    $(".cine-badge",el)?.remove();
+    el.classList.toggle("cine-set", Boolean(item.count));
+    if (!item.badge) return;
+    if (item.collage?.length) {
+      const extra = document.createElement("div");
+      extra.className = "cine-montage";
+      extra.setAttribute("aria-hidden","true");
+      const backdrop = document.createElement("img");
+      backdrop.alt = "";
+      backdrop.className = "cine-glow";
+      backdrop.src = item.poster;
+      extra.append(backdrop);
+      for (const url of item.collage) {
+        const img = document.createElement("img");
+        img.alt = "";
+        img.src = url;
+        img.addEventListener("error",()=>img.remove(),{once:true});
+        extra.append(img);
+      }
+      el.insertBefore(extra,$(".cf-scrim",el));
+    }
+    const badge = document.createElement("span");
+    badge.className = "cine-badge num";
+    badge.setAttribute("aria-hidden","true");
+    if (item.count) badge.innerHTML = '<svg viewBox="0 0 20 20"><path d="M2 7l8-4 8 4-8 4zM2 11l8 4 8-4M2 15l8 4 8-4"/></svg>';
+    badge.append(item.count ? item.badge+" · "+item.count+" 部" : item.badge);
+    el.append(badge);
+  }
+
   function createVirtualCardEl(vIdx, item) {
     const el = document.createElement("article");
     el.className = "cf-card";
@@ -1686,6 +1802,7 @@
       <div class="cf-shade" aria-hidden="true"></div>
     `;
 
+    if (item.libraryId) patchCollection(el,item);
     const img = $(".cf-poster", el);
     const entry = {
       el,
@@ -1710,12 +1827,16 @@
   }
 
   function patchVirtualCardContent(entry, item) {
+    // Library summaries are immutable between revisions. Keep the content
+    // untouched while the 3D transform is the only thing changing.
+    if (item.libraryId && entry.currentItem===item) return;
     entry.currentItem = item;
     if (entry.itemKey !== item.key) {
       entry.itemKey = item.key;
       entry.el.dataset.key = item.key;
       entry.img.src = item.poster;
       entry.img.alt = item.title;
+      if (item.libraryId || entry.el.querySelector(".cine-badge")) patchCollection(entry.el,item);
     }
     entry.el.setAttribute("aria-label", `${item.title}，${item.metaText}`);
     const charLen = Array.from(String(item.title || "")).length;
@@ -1943,10 +2064,8 @@
       p.activeDeckLen = len;
       state.savedPosByDeck[activeDeckKey()] = nearestIdx;
 
-      const whisperEl = $("#stage-whisper");
-      if (whisperEl) {
-        whisperEl.textContent = `点击中心海报搜 4K 片源  ·  ${nearestIdx + 1} / ${len}`;
-      }
+      if (inLibrary()) cinema.focus(centerItem.libraryId);
+      updateWhisper(nearestIdx, len);
       if (keyOrIdxChanged) {
         applyAmbientForItem(centerItem, centerEntry?.img, firstInit);
       }
@@ -2127,6 +2246,16 @@
     const d = state.data;
     if (!d) return;
 
+    if (cinema.shelves.use()) {
+      clearMountedStageCards();
+      renderTopbarAndDock();
+      AmbientField.transitionTo(PALETTES.bladerunner2049, 760);
+      cinema.shelves.render();
+      return;
+    }
+    cinema.shelves.dispose();
+    cinema.prepare();
+    if (inLibrary()) state.savedPosByDeck.library = cinema.position();
     syncMineDefaultIndexIfNeeded();
 
     const hasSources = Boolean(d.has_source || (d.sources || []).length > 0);
@@ -2136,21 +2265,19 @@
 
     const deckKey = activeDeckKey();
     const items = currentDeckItems();
-    const isEmptyMine = deckKey === "mine" && items.length === 0;
+    const empty = deckKey !== "featured" && items.length === 0;
 
     contentEl.innerHTML = `
       <div class="home-canvas">
         <header class="hero-header">
-          <h1 class="hero-title">想看电影？Cue 一下就好</h1>
-          <p class="hero-sub" id="hero-sub">${esc(computeHeroSubtitle())}</p>
-          ${noticeHtml}
+          ${inLibrary() ? cinema.filters() : `<h1 class="hero-title">想看电影？Cue 一下就好</h1><p class="hero-sub" id="hero-sub">${esc(computeHeroSubtitle())}</p>${noticeHtml}`}
         </header>
 
         ${
-          isEmptyMine
-            ? renderMineEmptyStageHtml()
+          empty
+            ? (inLibrary() ? cinema.empty() : renderMineEmptyStageHtml())
             : `
-          <section class="cf-viewport" id="cf-viewport" aria-label="电影海报 Cover Flow 舞台">
+          <section class="cf-viewport" id="cf-viewport" aria-label="${inLibrary() ? esc(cinema.stageLabel()) : "电影海报 Cover Flow 舞台"}">
             <div class="cf-track" id="cf-track"></div>
           </section>
 
@@ -2162,7 +2289,7 @@
 
     renderTopbarAndDock();
 
-    if (!isEmptyMine) {
+    if (!empty) {
       bindCoverFlowGestures();
       const fallbackIdx = defaultDeckIndex(items.length);
       const savedIdx = state.savedPosByDeck[deckKey];
@@ -2352,6 +2479,11 @@
     const idx = items.length >= 8 ? wrapIndex(rounded, items.length) : clamp(rounded, 0, items.length - 1);
     const item = items[idx];
     if (!item) return;
+    if (item.libraryId) {
+      if (item.target) { location.hash = item.target; return; }
+      cinema.openCard(item);
+      return;
+    }
     const q = item.searchQuery || cleanMovieTitle(item.title);
     state.returnToSheet = null;
     if (searchInput) {
@@ -2440,7 +2572,101 @@
     }
   }
 
+  const cinema = window.createCueCinema({
+    root: drawerContent, stage: contentEl, api, esc, formatBytes, showToast, makeFallbackPoster,
+    mount: html => openDrawerWithMode("cinema", html),
+    active: () => state.drawerMode === "cinema",
+    visible: inLibrary,
+    findChannel:query => openQuark({channel:true,query}),
+    connect: () => openQuark(),
+    close: () => closeDrawer(),
+    refresh: (reset = false) => {
+      if (!inLibrary()) {
+        if (state.drawerMode === "search" || state.drawerMode === "sheet") refreshLiveSurfaces();
+        return;
+      }
+      if (cinema.shelves.use()) {
+        renderTopbarAndDock();
+        cinema.shelves.repaint();
+        return;
+      }
+      const cards = cinema.deck();
+      if (reset || !$("#cf-track") || !cards.length) {
+        if (reset) state.savedPosByDeck.library = 0;
+        renderHomeView({ animate: reset, choreo: reset ? "switch" : "done" });
+        return;
+      }
+      cinema.updateFilters();
+      const p = state.phys;
+      const next = cards.findIndex(card => card.libraryId === p.activeCenterKey.split(":")[1]);
+      if (next >= 0 && p.activeCenterIdx !== next && !p.isDragging) {
+        p.pos = p.target = next;
+        p.vel = 0;
+      }
+      refreshLiveSurfaces();
+    },
+  });
+
+  const quarkLibrary = window.createQuarkLibrary({
+    root: drawerContent, api, esc, formatBytes, showToast,
+    mount: html => openDrawerWithMode("quark", html),
+    active: () => state.drawerMode === "quark",
+    authChanged: connected => {
+      state.data.quark_connected = connected;
+      cinema.authChanged(connected);
+      if (!connected) {
+        scope.value = "public";
+        try { localStorage.removeItem("cue-search-scope"); } catch {}
+      }
+      renderTopbarAndDock();
+      void loadState({silent:true}).catch(() => {});
+    },
+    showLibrary: refreshLibrary,
+    includeFolder: folder => cinema.includeFolder(folder),
+  });
+
+  async function refreshLibrary(rescan = true) {
+    if (!state.data?.quark_connected) return openQuark();
+    if (!inLibrary()) tabLibrary.click();
+    else if (state.drawerMode) closeDrawer();
+    if (rescan) {
+      try {
+        await api("/api/quark/library/scan", {method:"POST", body:{automatic:false}});
+        showToast("正在检查新入库的视频");
+      } catch (err) { showToast(sanitizeUserErrorMessage(err, "更新失败，请稍后重试")); }
+    }
+    await cinema.load(!rescan, true);
+  }
+
+  const targets = window.createCueTargets({
+    root:dialogContent, api, esc, open:html => openSettingsDialog({custom:html}),
+    close:closeDialog, data:() => state.data, reload:() => loadState({silent:true}),
+    showToast, resolveMagnet:resolveResourceMagnet, copy:copySyncNow,
+    library:refreshLibrary, quark:openQuark, backToSettings:() => openSettingsDialog(),
+  });
+
+  function openQuark(options = {}) {
+    if (!state.data?.quark_available) {
+      showToast("请从本机地址打开 Cue 使用夸克网盘");
+      return;
+    }
+    if (dialogEl.open) closeDialog({ fromPopstate: true });
+    if (state.overlayDepth > 1) popOverlayHistoryTo(1);
+    if (state.drawerMode === "search") {
+      cancelActiveSearch();
+      clearAutoFilledSearchIfNeeded();
+    }
+    state.returnToSheet = null;
+    quarkLibrary.open(options);
+  }
+
   function openDrawerWithMode(mode, html, { historyDepth = 1 } = {}) {
+    if (mode !== "cinema" && state.drawerMode === "cinema") cinema.stop();
+    if (mode !== "quark" && state.drawerMode === "quark") {
+      quarkLibrary.stop();
+      clearAutoFilledSearchIfNeeded();
+    }
+    $("#open-quark").classList.toggle("active", mode === "quark");
     if (state.drawerClosingTimer) {
       clearTimeout(state.drawerClosingTimer);
       state.drawerClosingTimer = null;
@@ -2496,6 +2722,12 @@
 
   function closeDrawer({ fromPopstate = false, keepHistory = false } = {}) {
     if (!state.drawerMode && drawerBackdrop.hidden) return;
+    if (state.drawerMode === "cinema") cinema.stop();
+    if (state.drawerMode === "quark") {
+      quarkLibrary.stop();
+      $("#open-quark").classList.remove("active");
+      clearAutoFilledSearchIfNeeded();
+    }
     const wasSearch = state.drawerMode === "search";
     if (wasSearch) {
       cancelActiveSearch();
@@ -2545,9 +2777,18 @@
     return { deduped: sorted, filtered };
   }
 
+  function localAction(title, year) {
+    const item = state.data?.quark_connected && cinema.find(title,year);
+    if (!item) return "";
+    return `<button type="button" class="primary btn-sm" data-action="open-catalog" data-item="${esc(item.id)}">
+      ${item.kind==="series" ? "夸克选集" : "夸克播放"}</button>`;
+  }
+
   function renderSearchDrawerHtml(animateRows = false) {
     const res = state.searchResults;
     const headTitle = `“${esc(state.query)}” 的高清片源`;
+    const action = localAction(state.query);
+    const saved = action ? `<div class="q-destination row-item"><span class="row-main">夸克影视库中已有这部作品</span>${action}</div>` : "";
     const backBtnHtml = state.returnToSheet
       ? `<button type="button" class="drawer-back-btn" data-action="back-to-sheet">‹ 返回列表</button>`
       : "";
@@ -2563,7 +2804,7 @@
           <button type="button" class="icon-close" data-action="close-drawer" aria-label="关闭搜索结果">×</button>
         </div>
         <div class="drawer-body">
-          <div class="empty-row">正在连接云端片源网关查找高清版本，请稍候...</div>
+          ${saved}<div class="empty-row">正在连接云端片源网关查找高清版本，请稍候...</div>
         </div>
       `;
     }
@@ -2635,7 +2876,10 @@
               <div class="row-title">${esc(displayTitle)}</div>
               <div class="row-sub">${badges.join("")}</div>
             </div>
-            <div class="row-actions">${primaryBtn}${secondaryBtn}</div>
+            <div class="row-actions">${primaryBtn}${secondaryBtn}
+              ${(state.data.quark_connected || state.data.nas_ready) ? `<button type="button" class="text-link"
+                data-action="choose-target" data-rid="${esc(it.id)}" aria-label="下载到">下载到…</button>` : ""}
+            </div>
           </li>
         `;
       })
@@ -2665,6 +2909,7 @@
           <span class="drawer-sub num">共 ${filtered.length} 条可用源</span>
         </div>
         <div class="drawer-head-right">
+          ${state.data?.quark_connected ? `<button type="button" class="text-link" data-action="open-quark" data-title="${esc(state.query)}">搜夸克网盘</button><button type="button" class="text-link" data-action="search-channel" data-title="${esc(state.query)}">搜频道</button>` : ""}
           <div class="segmented compact" role="tablist" aria-label="画质筛选">
             <button type="button" class="${state.filterRes === "all" ? "active" : ""}" data-action="filter-res" data-res="all">全部</button>
             <button type="button" class="${state.filterRes === "2160" ? "active" : ""}" data-action="filter-res" data-res="2160">4K</button>
@@ -2674,6 +2919,7 @@
         <button type="button" class="icon-close" data-action="close-drawer" aria-label="关闭">×</button>
       </div>
       <div class="drawer-body">
+        ${saved}
         ${errBanner}
         ${rows ? `<ul class="row-list ${animateRows ? "stagger-in" : ""}">${rows}</ul>` : emptyHtml}
       </div>
@@ -2708,7 +2954,7 @@
 
         let badge = `<span class="badge">既往想看</span>`;
         let watchBtn = "";
-        let extraBtn = `<button type="button" class="primary btn-sm" data-action="quick-search" data-title="${esc(clean)}">Cue 搜片</button>`;
+        let extraBtn = `<button type="button" class="primary btn-sm" data-action="quick-search" data-title="${esc(clean)}">${d.quark_connected ? "搜片源" : "Cue 搜片"}</button>`;
 
         if (is115Mode && linked) {
           if (linked.status === "completed") {
@@ -2737,6 +2983,7 @@
             </div>
             <div class="row-actions">
               <button type="button" class="text-link muted" data-action="focus-on-stage" data-key="wl-${esc(w.id)}" data-wl-id="${esc(w.id)}" data-clean="${esc(clean.toLowerCase())}">舞台定位</button>
+              ${localAction(clean,w.year) || (state.data?.quark_connected ? `<button type="button" class="text-link" data-action="open-quark" data-title="${esc(clean)}">搜夸克</button>` : "")}
               ${watchBtn}
               ${extraBtn}
             </div>
@@ -3220,6 +3467,7 @@
             <button type="button" role="tab" aria-selected="${!is115}" class="${!is115 ? "active" : ""}" data-action="setup-mode" data-mode="magnet">纯复制磁力</button>
           </div>
           <div class="mode-panel">${driveBlock}</div>
+          ${state.data?.quark_available ? `<button class="text-link q-setup" type="button" data-action="open-quark">浏览夸克网盘或转存分享 ›</button>` : ""}
         </section>
 
         <div class="setup-footer">
@@ -3314,7 +3562,7 @@
     }
   }
 
-  function openSettingsDialog({ openAdvanced = false, focusDouban = false } = {}) {
+  function openSettingsDialog({ openAdvanced = false, focusDouban = false, custom = "" } = {}) {
     if (!state.data) return;
     if (state.dialogClosingTimer) {
       clearTimeout(state.dialogClosingTimer);
@@ -3327,10 +3575,11 @@
     state.folderReqSeq += 1;
     state.folderBrowser = null;
     state.settingsMode = state.data?.mode || "magnet";
-    if (!state.data.demo_mode && !state.cachedDiagText) {
+    if (!custom && !state.data.demo_mode && !state.cachedDiagText) {
       refreshDiagnosticsSnapshot();
     }
-    renderSettingsDialog({ openAdvanced });
+    if (custom) dialogContent.innerHTML = custom;
+    else renderSettingsDialog({ openAdvanced });
     if (!dialogEl.open) {
       dialogEl.classList.remove("closing");
       dialogEl.showModal();
@@ -3588,6 +3837,7 @@ volumes:
             <button type="button" role="tab" aria-selected="${!is115}" class="${!is115 ? "active" : ""}" data-action="settings-mode" data-mode="magnet">纯复制磁力</button>
           </div>
           ${modeSection}
+          ${targets.settings(d)}
         </section>
 
         ${
@@ -3734,11 +3984,11 @@ volumes:
   function refreshLiveSurfaces() {
     syncMineDefaultIndexIfNeeded();
     renderTopbarAndDock();
-    if (state.view === "home") {
+    if (state.view === "home" && !cinema.shelves.use()) {
       const hasTrack = Boolean($("#cf-track"));
       const items = currentDeckItems();
       const len = items.length;
-      const wantEmptyMine = activeDeckKey() === "mine" && len === 0;
+      const wantEmptyMine = activeDeckKey() !== "featured" && len === 0;
       if ((wantEmptyMine && hasTrack) || (!wantEmptyMine && !hasTrack)) {
         renderHomeView({ animate: false, choreo: "done" });
       } else {
@@ -3771,7 +4021,17 @@ volumes:
     if (reqSeq !== state.loadStateSeq) return;
     const fp = computeFingerprint(data);
     const changed = fp !== state.lastFingerprint;
+    const wasConnected = state.data?.quark_connected;
     state.data = data;
+    if (wasConnected && !data.quark_connected) {
+      if (state.drawerMode === "quark") closeDrawer();
+      cinema.authChanged(false);
+      if (inLibrary()) {
+        state.deck = "featured";
+        history.replaceState(null, "", "#home");
+        renderHomeView({animate:false, choreo:"done"});
+      }
+    } else if (wasConnected === false && data.quark_connected) cinema.authChanged(true);
     state.lastFingerprint = fp;
     if (changed) {
       state.cachedDiagText = "";
@@ -3781,6 +4041,11 @@ volumes:
       // 开箱第 0 秒直达满血 3D Cover Flow 海报舞台，仅当非演示模式且 URL 显式带 #setup 才进向导页
       const wantSetup = !data.demo_mode && window.location.hash === "#setup";
       state.view = wantSetup ? "setup" : "home";
+      if (!wantSetup && data.quark_available && libraryHash()) {
+        state.deck = "library";
+        void cinema.load(true);
+      }
+      if (data.quark_connected && !inLibrary()) void cinema.load(false,false,true);
       if (state.view === "setup") {
         renderSetupView({ animate: true });
       } else {
@@ -3795,9 +4060,32 @@ volumes:
     }
   }
 
-  async function runSearch(query) {
+  async function runSearch(query, { publicOnly = false } = {}) {
     const q = (query || "").trim();
     if (!q) return;
+    // Avoid passing a private Quark link or pickup code to the public film search.
+    if (/pan\.quark\.cn\/s\//i.test(q)) {
+      if (searchInput) { searchInput.value = ""; searchInput.blur(); syncSearchInputDecor(); }
+      openQuark({ link: q });
+      return;
+    }
+    if (/^(?:https?:\/\/)?t\.me\//i.test(q)) {
+      searchInput.value = ""; searchInput.blur(); syncSearchInputDecor();
+      if (!state.data?.quark_connected) { openQuark(); return; }
+      openQuark({channel:true, address:q});
+      return;
+    }
+    if (!publicOnly && inLibrary()) {
+      searchInput.blur();
+      cinema.list(q);
+      return;
+    }
+    if (!publicOnly && privateSearch()) {
+      searchInput.blur();
+      if (q.length > 100) return showToast("夸克搜索词最多 100 个字符");
+      openQuark({query:q, channel:scope.value === "channel"});
+      return;
+    }
     if (searchInput && document.activeElement === searchInput) {
       searchInput.blur();
     }
@@ -4052,6 +4340,11 @@ volumes:
         cueCenterFilm();
       } else if (action === "switch-deck") {
         const nextDeck = btn.dataset.deck;
+        if (nextDeck==="library" && inLibrary() && libraryHash() && location.hash!=="#library") {
+          if (state.drawerMode) closeDrawer();
+          location.hash = "#library";
+          return;
+        }
         if (state.deck !== nextDeck) {
           const curItems = currentDeckItems();
           if (curItems.length > 0) {
@@ -4059,8 +4352,18 @@ volumes:
             state.savedPosByDeck[activeDeckKey()] =
               curItems.length >= 8 ? wrapIndex(curRound, curItems.length) : clamp(curRound, 0, curItems.length - 1);
           }
-          state.deck = nextDeck;
+          const changeLibrary = inLibrary() || nextDeck === "library";
           closeDrawer();
+          state.deck = nextDeck;
+          if (changeLibrary) {
+            searchInput.value = "";
+            state.searchFilledFromCard = false;
+            syncSearchInputDecor();
+            history.replaceState(null, "", inLibrary() ? (libraryHash() ? location.hash : "#library") : "#home");
+            renderHomeView({ animate: true, choreo: "switch" });
+            if (inLibrary()) void cinema.load(true);
+            return;
+          }
           const nextItems = currentDeckItems();
           if (nextDeck === "mine" && nextItems.length === 0) {
             renderHomeView({ animate: true, choreo: "switch" });
@@ -4085,9 +4388,18 @@ volumes:
       } else if (action === "back-to-sheet") {
         restoreSheetFromSearch();
       } else if (action === "retry-search") {
-        if (state.query) await runSearch(state.query);
+        if (state.query) await runSearch(state.query, { publicOnly: true });
+      } else if (action === "open-catalog") {
+        if (state.drawerMode==="search") cancelActiveSearch();
+        void cinema.open(btn.dataset.item);
+      } else if (action === "search-channel") {
+        openQuark({query:btn.dataset.title || "", channel:true});
+      } else if (action === "open-quark") {
+        if (btn.id === "open-quark" && state.drawerMode === "quark") closeDrawer();
+        else openQuark({ query: (btn.dataset.title || "").slice(0, 100) });
       } else if (action === "open-sheet") {
-        openSheetDrawer(btn.dataset.tab || "watchlist");
+        if (inLibrary() && btn === openSheetBtn) cinema.list();
+        else openSheetDrawer(btn.dataset.tab || "watchlist");
       } else if (action === "sheet-tab") {
         state.sheetTab = btn.dataset.tab || "watchlist";
         drawerContent.innerHTML = renderSheetDrawerHtml(true);
@@ -4383,6 +4695,11 @@ volumes:
           drawerContent.innerHTML = renderSearchDrawerHtml(true);
           prewarmVisibleSearchMagnets(state.searchSeq);
         }
+      } else if (action === "choose-target") {
+        const item = state.searchResults?.items?.find(r => r.id === btn.dataset.rid);
+        if (!item) return showToast("片源已更新，请重新搜索");
+        const source = currentDeckItems().find(i => (i.searchQuery || cleanMovieTitle(i.title)) === state.query);
+        await targets.choose(item, source?.year);
       } else if (action === "save-115") {
         const rid = btn.dataset.rid;
         btn.disabled = true;
@@ -4561,7 +4878,7 @@ volumes:
           state.searchFilledFromCard = true;
           syncSearchInputDecor();
         }
-        await runSearch(title);
+        await runSearch(title, { publicOnly: true });
       } else if (action === "sync-douban") {
         btn.disabled = true;
         const orig = btn.textContent;
@@ -4901,6 +5218,10 @@ volumes:
 
     if (e.key === "Escape") {
       if (hasOpenDialog) return;
+      if ((state.drawerMode === "quark" && quarkLibrary.back()) || (state.drawerMode === "cinema" && cinema.back())) {
+        e.preventDefault();
+        return;
+      }
       if (state.drawerMode === "search" && state.returnToSheet) {
         e.preventDefault();
         restoreSheetFromSearch();
@@ -4913,10 +5234,18 @@ volumes:
       return;
     }
 
-    if (isTyping) return;
+    if (isTyping || (tag === "button" && e.key === "Enter")) return;
 
     if (e.key === "/" && state.view === "home" && !hasOpenDialog) {
       e.preventDefault();
+      if (state.drawerMode === "cinema") {
+        $("#cinema-search, #cinema-match")?.focus();
+        return;
+      }
+      if (state.drawerMode === "quark") {
+        $("#q-query")?.focus();
+        return;
+      }
       if (searchInput) {
         searchInput.focus();
         searchInput.select();
@@ -4924,7 +5253,8 @@ volumes:
       return;
     }
 
-    if (state.view === "home" && !state.drawerMode && !hasOpenDialog) {
+    if (state.view === "home" && !state.drawerMode && !hasOpenDialog && !cinema.shelves.use()) {
+      if (inLibrary() && (e.target?.closest?.(".cine-picker") || (e.key==="Enter" && e.target?.closest?.("a,button")))) return;
       if (e.key === "ArrowLeft") {
         e.preventDefault();
         nudgeTargetBy(-1);
@@ -4981,13 +5311,17 @@ volumes:
   });
 
   openSettingsBtn.addEventListener("click", () => openSettingsDialog());
-  modePill.addEventListener("click", () => openSettingsDialog());
+  modePill.addEventListener("click", () => inLibrary() ? cinema.manage() : openSettingsDialog());
 
   brandLink.addEventListener("click", (e) => {
     e.preventDefault();
     if (!state.data) return;
     if (state.drawerMode) {
       closeDrawer();
+      return;
+    }
+    if (inLibrary()) {
+      tabFeatured.click();
       return;
     }
     if (state.view === "setup") {
@@ -5004,6 +5338,26 @@ volumes:
   window.addEventListener("hashchange", () => {
     const d = state.data;
     if (!d || d.demo_mode) return;
+    if (d.quark_available && libraryHash() && inLibrary()) {
+      if (state.drawerMode) closeDrawer({fromPopstate:true});
+      renderHomeView({animate:true,choreo:"switch"});
+      return;
+    }
+    if (d.quark_available && libraryHash() && !inLibrary()) {
+      state.view = "home";
+      if (state.deck === "library") state.deck = "featured";
+      tabLibrary.click();
+      return;
+    }
+    if (inLibrary() && window.location.hash === "#home") {
+      tabFeatured.click();
+      return;
+    }
+    if (window.location.hash === "#quark") {
+      history.replaceState(null, "", inLibrary() ? (libraryHash() ? location.hash : "#library") : "#home");
+      openQuark();
+      return;
+    }
     const wantSetup = window.location.hash === "#setup";
     const nextView = wantSetup ? "setup" : "home";
     if (state.view !== nextView) {
@@ -5027,6 +5381,10 @@ volumes:
   async function boot() {
     try {
       await loadState({ silent: false });
+      if (window.location.hash === "#quark" && state.data?.quark_available) {
+        history.replaceState(null, "", "#home");
+        openQuark();
+      }
     } catch (err) {
       dockWrap.hidden = true;
       contentEl.innerHTML = `
@@ -5041,6 +5399,7 @@ volumes:
     state.pollTimer = setInterval(() => {
       if (document.hidden) return;
       loadState({ silent: true }).catch(() => {});
+      if (inLibrary()) void cinema.load();
     }, 6000);
   }
 

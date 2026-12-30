@@ -2002,6 +2002,10 @@ dialog > #toast {
     pointer-events: none;
     transform: translate3d(0, 14px, 0);
   }
+  /* The invisible mobile dock must not intercept actions in the bottom sheet. */
+  body.has-drawer .liquid-dock {
+    pointer-events: none;
+  }
   body.has-drawer .glass-drawer-backdrop {
     padding-bottom: calc(14px + env(safe-area-inset-bottom, 0px));
   }

@@ -1,0 +1,87 @@
+/* Cue library. Keep the ambient canvas, condensed glass controls and shared dock. */
+.lib-scroll {
+  position: relative; flex: 1; height: 100%; min-height: 0; overflow-y: auto; overflow-x: hidden;
+  scrollbar-width: thin; scrollbar-color: #ffffff1f transparent; overscroll-behavior: contain;
+  mask-image: linear-gradient(to bottom, transparent, black 10px, black calc(100% - 108px), transparent calc(100% - 49px));
+  scroll-padding: 16px 0 116px;
+}
+.lib-main { width: min(1280px, 100%); margin: auto; padding: clamp(14px,3vh,36px) clamp(26px,5vw,76px) 138px; }
+.lib-main h1,.lib-main h2,.lib-main p { margin: 0; }
+.lib-main h1 { font-size: clamp(26px,2.6vw,38px); font-weight: 660; line-height: 1.25; letter-spacing: -.036em; outline: none; }
+.lib-main h2 { font-size: clamp(18px,1.65vw,23px); font-weight: 620; line-height: 1.25; letter-spacing: -.02em; }
+.lib-main h2 small { font-size: 13px; color: var(--ink-soft); font-weight: 400; padding-left: 4px; }
+.lib-main a { color: inherit; text-decoration: none; }
+.lib-main svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-linejoin: round; stroke-linecap: round; stroke-width: 1.6; flex: none; }
+.lib-main .lib-sub { margin-top: 7px; font-size: 13px; line-height: 1.5; color: var(--ink-soft); }
+.lib-main .lib-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 22px; }
+.lib-actions,.lib-line,.lib-header .ghost,.lib-more,.lib-crumb { display: flex; align-items: center; }
+.lib-actions { gap: 10px; flex-wrap: wrap; }
+.lib-actions :is(a,button) { display: inline-flex; justify-content: center; align-items: center; gap: 6px; flex-shrink: 0; }
+.lib-actions .ghost { background: rgba(255,255,255,.075); border-color: rgba(255,255,255,.085); font-size: 13px; font-weight: 450; color: var(--ink); }
+.lib-actions .ghost:hover { background: rgba(255,255,255,.14); }
+.lib-main .lib-crumb { gap: 6px; font-size: 13px; color: var(--ink-soft); margin-bottom: 8px; flex-wrap: wrap; }
+.lib-crumb svg { width: 11px; }
+.lib-line { justify-content: space-between; flex-wrap: wrap; gap: 10px; margin: 28px 0 15px; }
+.lib-line .lib-more { color: var(--ink-soft); font-size: 13px; gap: 3px; }
+.lib-line .lib-more:hover,.lib-crumb a:hover { color: white; }
+.lib-more svg { width: 12px; }
+.lib-main .lib-season,.lib-main .lib-episode {
+  position: relative; isolation: isolate; overflow: hidden; border-radius: 18px;
+  background: rgba(255,255,255,.06); box-shadow: inset 0 0 0 1px #ffffff14;
+  transition: transform .28s var(--ease-out), background-color .2s;
+}
+.lib-main small { display: block; font-size: 12px; color: var(--ink-soft); margin-top: 3px; font-weight: 400; }
+.lib-portrait { position: relative; display: block; aspect-ratio: 2/3; background: #fff1; border-radius: 12px; overflow: hidden; }
+.lib-portrait img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; transition: transform .4s var(--ease-out); }
+.lib-portrait::after { position: absolute; content: ""; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px #ffffff12; }
+.lib-select { display: flex; align-items: center; position: relative; background: #ffffff0e;
+  box-shadow: inset 0 0 0 1px #ffffff1a; color: var(--ink); border-radius: 11px; font-size: 13px; }
+.lib-select select {
+  appearance: none; background: transparent; color: inherit; color-scheme: dark; font: inherit; cursor: pointer;
+  border: none; padding: 9px 28px 9px 13px; height: 38px; border-radius: inherit; width: 100%;
+  field-sizing: content; min-width: 90px; max-width: 158px; text-overflow: ellipsis;
+}
+.lib-select.chosen { color: #aedbff; background: #2997ff2b; box-shadow: inset 0 0 0 1px #69b6ff42; }
+.lib-select svg { transform: rotate(90deg); position: absolute; pointer-events: none; right: 9px; width: 13px; }
+.lib-season > span:nth-child(2) { flex: 1; min-width: 0; }
+.lib-season strong,.lib-episode strong { font-size: 15px; font-weight: 570; }
+.lib-season > svg { color: var(--ink-muted); width: 13px; }
+.lib-intro { display: flex; align-items: center; gap: clamp(16px,2.5vw,36px); }
+.lib-intro > div { min-width: 0; }
+.lib-intro h1 { overflow-wrap: anywhere; }
+.lib-portrait { flex: 0 0 clamp(105px,14vw,172px); }
+.lib-intro .lib-actions { margin-top: 15px; gap: 14px; }
+.lib-intro details { font-size: 13px; color: var(--ink-soft); margin-top: 9px; max-width: 660px; }
+.lib-intro summary { cursor: pointer; }
+.lib-intro details p { margin: 6px 0; }
+.lib-seasons,.lib-episodes { display: grid; grid-template-columns: repeat(auto-fill,minmax(178px,1fr)); gap: 12px; margin-top: 16px; }
+.lib-main .lib-season { display: flex; align-items: center; padding: 15px; gap: 14px; border-radius: 13px; }
+.lib-season-num { font-size: 25px; font-weight: 580; opacity: .65; letter-spacing: -.04em; font-variant-numeric: tabular-nums; }
+.lib-episodes { grid-template-columns: repeat(auto-fill,minmax(146px,1fr)); }
+.lib-main .lib-episode { cursor: pointer; border: 0; color: var(--ink); text-align: left; padding: 14px 15px; border-radius: 12px; }
+.lib-episode strong { display: block; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.lib-episode i { position: absolute; inset: auto auto 0 0; height: 3px; background: #64bcff; }
+.lib-main .lib-episode.unavailable { cursor: default; box-shadow: none; border: 1px dashed #ffffff38; color: var(--ink-muted); background: transparent; }
+@media (hover:hover) {
+  .lib-main :is(.lib-season,.lib-episode:not(.unavailable)):hover { transform: translateY(-3px); background: #ffffff1c; }
+}
+@media (max-width:715px) {
+  .lib-main { padding: 14px 16px 138px; }
+  .lib-main .lib-line { margin: 21px 0 12px; }
+  .lib-main .lib-season { gap: 10px; padding: 12px; }
+  .lib-seasons,.lib-episodes { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; }
+  .lib-episode small { font-size: 11px; }
+  .lib-intro { align-items: flex-start; }
+  .lib-intro .lib-actions { gap: 9px; }
+  .lib-intro h1 { font-size: 21px; }
+  .lib-intro .primary,.lib-actions .ghost { font-size: 12px; padding: 6px 10px; }
+  .lib-portrait { flex-basis: 86px; }
+  .lib-main .lib-sub { margin-top: 4px; font-size: 12px; }
+}
+@media (prefers-reduced-motion:reduce) { .lib-main * { transition: none !important; } }
+body.view-library #content:has(.lib-scroll)::before {
+  content:""; pointer-events:none; position: absolute; z-index:-1; inset:-100px 0 0;
+  background: linear-gradient(#070b11a6, #090d15a1 45%, #080b12ba);
+}
+.lib-main h2 small { display:inline; white-space:nowrap; }
+#lib-tag-fields .input { margin-top: 5px; width: 100%; }

@@ -1,3 +1,5 @@
+.venv-quark/
+
 .venv/
 .venv-cue/
 cue-data/
@@ -24,3 +26,7 @@ packaging/fnos/app/ui/images/*.png
 packaging/macos/assets/*.png
 packaging/macos/assets/*.icns
 packaging/windows/*.ico
+# Local encrypted journals and private snapshots
+*.cue
+*.enc
+*.sqlite*
