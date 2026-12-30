@@ -41,10 +41,12 @@ globalThis.cueSeasons = (() => {
     return url ? anchor(url,text,`${type}评分 ${source} ${value}，查看来源`) : text;
   }
   function source(item) {
-    if (!Number.isSafeInteger(item.tvmaze) || item.tvmaze<=0) return "";
+    const fromDouban=Object.values(item.seasonInfo || {}).some(i=>i.doubanArt);
+    if (!Number.isSafeInteger(item.tvmaze) || item.tvmaze<=0)
+      return fromDouban ? '<div class="season-credit">分季海报来自豆瓣</div>' : "";
     return `<div class="season-credit">海报与播出资料来自 ${anchor("https://www.tvmaze.com/shows/"+item.tvmaze,
       "TVmaze ↗","TVmaze 剧集资料")} · ${anchor("https://creativecommons.org/licenses/by-sa/4.0/",
-      "CC BY-SA","CC BY-SA 许可协议")}${Object.values(item.seasonInfo || {}).some(i=>i.doubanArt)?" · 部分海报来自豆瓣":""}</div>`;
+      "CC BY-SA","CC BY-SA 许可协议")}${fromDouban?" · 部分海报来自豆瓣":""}</div>`;
   }
   function card(item,n,episodes,esc,poster,{href,selected=false}={}) {
     const info = data(item,n);
@@ -85,7 +87,8 @@ globalThis.cueSeasons = (() => {
 
   const incomplete = item => item.online && /^tt\d+$/.test(item.subject || "") &&
     (!number(item.rating || item.extra?.rating) || item.files.some(f=>f.season>0 &&
-      (!data(item,f.season).art || !number(data(item,f.season).rating) && !audience(data(item,f.season)))));
+      (!data(item,f.season).art || data(item,f.season).landscape && data(item,f.season).douban ||
+        !number(data(item,f.season).rating) && !audience(data(item,f.season)))));
   async function refresh(item,api,signal,paint,retry=false) {
     if (!item.online || !retry && !item.seasonsDue && !item.seasonsBusy) return;
     const url = "/api/quark/library/item/"+item.id+"/seasons";

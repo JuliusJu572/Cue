@@ -40,8 +40,17 @@ def due(item):
             stored.get("version") != CATALOG_VERSION
             or stored.get("until", 0) <= time.time()
             or numbers != stored.get("numbers")
+            or any(row.get("retryPortrait") for row in stored.get("entries", {}).values())
         )
     )
+
+
+def _card(record):
+    data = {k: record[k] for k in PUBLIC_KEYS if record.get(k)}
+    images = record.get("images")
+    if images and safe_poster_url(images[0]):
+        data["doubanArt"] = True
+    return data
 
 
 def public(item):
@@ -49,15 +58,49 @@ def public(item):
     return {
         "tvmaze": info.get("tvmaze", 0),
         "seasonRegion": info.get("region", ""),
-        "seasonInfo": {
-            n: {k: record[k] for k in PUBLIC_KEYS if record.get(k)}
-            for n, record in info.get("entries", {}).items()
-        },
+        "seasonInfo": {n: _card(record) for n, record in info.get("entries", {}).items()},
     }
 
 
 def art_rows(item):
     return (v for v in item.get("seasonInfo", {}).get("entries", {}).values() if v.get("art"))
+
+
+def _wide_image(blob):
+    """Read common poster dimensions from a bounded header, without decoding the image."""
+    if blob.startswith(b"\x89PNG\r\n\x1a\n") and len(blob) >= 24:
+        return int.from_bytes(blob[16:20], "big") >= int.from_bytes(blob[20:24], "big") > 0
+    if blob[:4] == b"RIFF" and blob[8:16] == b"WEBPVP8X" and len(blob) >= 30:
+        return int.from_bytes(blob[24:27], "little") >= int.from_bytes(blob[27:30], "little")
+    if blob[:2] != b"\xff\xd8":
+        return False
+    index = 2
+    # JPEG APP and comment segments can contain embedded thumbnails. Follow
+    # their declared lengths to the primary frame instead of searching bytes.
+    for _ in range(64):
+        if index + 4 > len(blob) or blob[index] != 255:
+            return False
+        marker = blob[index + 1]
+        size = int.from_bytes(blob[index + 2 : index + 4], "big")
+        if size < 2 or index + 2 + size > len(blob) or marker in (0xD9, 0xDA):
+            return False
+        if marker in (0xC0, 0xC1, 0xC2) and size >= 8:
+            height = int.from_bytes(blob[index + 5 : index + 7], "big")
+            width = int.from_bytes(blob[index + 7 : index + 9], "big")
+            return width >= height > 0
+        index += 2 + size
+    return False
+
+
+def check_shape(entry, blob):
+    """A season portrait in the provider's index may actually be square."""
+    images = entry.get("images")
+    if not images or entry.get("landscape") or not sources.MAZE_IMAGE.fullmatch(images[0]):
+        return
+    if _wide_image(blob):
+        entry["landscape"] = True
+        if entry.get("douban"):
+            entry["retryPortrait"] = True
 
 
 def artwork(entry):
@@ -137,10 +180,26 @@ def parse_show(show, sid, maze_id, numbers, old, now):
     for n, row in rows.items():
         row["aired"] = sorted(set(row["aired"]))
         previous = old.get(n, {})
-        if not row["images"] and previous.get("douban") and previous.get("images"):
-            row["images"] = previous["images"]
-            row["year"] = row["year"] or previous["year"]
-            row["doubanArt"] = bool(previous.get("doubanArt") or safe_poster_url(row["images"][0]))
+        # A refreshed listing can offer a new episode still but no portrait.
+        # Keep a verified poster (and its cache key) for the same season.
+        previous_images = previous.get("images") or []
+        if row["images"] and row["images"] == previous_images and previous.get("landscape"):
+            row["landscape"] = True
+        upgraded = previous.get("doubanArt") and row["images"] and row["images"][0] in previous_images[1:]
+        if (
+            (not row["images"] or row.get("landscape") or upgraded)
+            and previous_images
+            and previous_images[0] not in used
+            and (not row["year"] or previous.get("year") == row["year"])
+            and not previous.get("landscape")
+            and (safe_poster_url(previous_images[0]) or sources.MAZE_IMAGE.fullmatch(previous_images[0]))
+        ):
+            row["images"] = previous_images
+            used.add(previous_images[0])
+            row["year"] = row["year"] or previous.get("year", 0)
+            row.pop("landscape", None)
+            if safe_poster_url(previous_images[0]):
+                row["doubanArt"] = True
         if previous.get("year") == row["year"]:
             row.update(
                 {
@@ -270,8 +329,18 @@ def _season_data(hit, entries, candidates, n, record):
     data = {"douban": row["subject"], "year": row["year"]}
     if row.get("rating"):
         data.update(rating=row["rating"], scored=int(time.time()))
-    if (not record.get("art") or record.get("landscape")) and row.get("cover"):
-        data.update(images=[row["cover"]], art=secrets.token_hex(16), landscape=False, doubanArt=True)
+    cover = row.get("cover")
+    if (
+        (not record.get("art") or record.get("landscape"))
+        and cover
+        and not any(cover in v.get("images", []) for v in entries.values())
+    ):
+        data.update(
+            images=[cover, *record.get("images", [])[:2]],
+            art=secrets.token_hex(16),
+            landscape=False,
+            doubanArt=True,
+        )
     return data
 
 
@@ -281,7 +350,9 @@ def scores(hit, data, active):
     needed = {
         int(n): row
         for n, row in entries.items()
-        if not row.get("art") or time.time() - max(row.get("scored", 0), row.get("rtChecked", 0)) > 14 * DAY
+        if not row.get("art")
+        or (row.get("landscape") and row.get("douban"))
+        or time.time() - max(row.get("scored", 0), row.get("rtChecked", 0)) > 14 * DAY
     }
     title = metadata.plain_title(hit["title"])
     if not needed or not safe_query(title) or not active():
@@ -332,7 +403,10 @@ class SeasonCatalog:
             entries = cached.get("entries", {})
             no_aggregate = not item.get("extra", {}).get("rating") and not cached.get("tvmazeRating")
             missing = any(
-                not v.get("art") or not (v.get("rating") or v.get("rtRating")) for v in entries.values()
+                not v.get("art")
+                or (v.get("landscape") and v.get("douban"))
+                or not (v.get("rating") or v.get("rtRating"))
+                for v in entries.values()
             )
             if (
                 retry
@@ -420,6 +494,8 @@ class SeasonCatalog:
                 }
                 data["listed"] = 0
             data["version"] = CATALOG_VERSION
+            for record in data["entries"].values():
+                record.pop("retryPortrait", None)
             publish(data)
             ttl = DAY if data.get("listed") else 1800
             for provider in (scores, season_scores):

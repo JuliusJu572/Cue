@@ -624,7 +624,9 @@ class Cinema:
                 if cached:
                     try:
                         image = self.store.cipher.decrypt(cached[0])
-                        return image, _kind(image)
+                        mime = _kind(image)
+                        quark_seasons.check_shape(hit, image)
+                        return image, mime
                     except (InvalidToken, ValueError):
                         pass
                 if not self._data["online"] or not hit:
@@ -650,6 +652,7 @@ class Cinema:
                     or self._poster_source(ref) is not hit
                 ):
                     raise HTTPException(404)
+                quark_seasons.check_shape(hit, image)
                 with self.store.db() as db:
                     db.execute(
                         "INSERT OR REPLACE INTO quark_art VALUES(?,?)",

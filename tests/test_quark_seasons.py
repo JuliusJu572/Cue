@@ -302,3 +302,70 @@ def test_named_limited_series_is_a_season_only_on_its_validated_first_season_pag
     assert not identify(doc, "/tv/postcards", 2, {"year": 2019})
     assert not identify(doc, "/tv/postcards", 1, {"year": 2022})
     assert not identify(doc, "/tv/other", 1, {"year": 2019})
+
+
+def test_portrait_replaces_episode_still_and_survives_catalog_refresh(monkeypatch):
+    show = tv()
+    parts = show["_embedded"]
+    parts["seasons"][0].pop("image")
+    still = IMG.replace("medium_portrait", "medium_landscape")
+    parts["episodes"][0]["image"] = {"medium": still}
+    rows = seasons.parse_show(show, SID, 25, [1, 2], {}, FIXED)
+    row = rows["1"]
+    assert row["landscape"] and row["images"] == [still]
+    img = "https://img9.doubanio.com/view/photo/m_ratio_poster/public/p11.jpg"
+    row.update(douban="123", rating="8.1", scored=4102444800)
+    rows["2"].update(douban="124", rating="9.3", scored=4102444800)
+    monkeypatch.setattr(meta, "series_page", lambda title: [names()[0] | {"cover": img}])
+    update = dict(seasons.scores(HIT, {"entries": rows}, lambda: True))
+    assert list(update) == ["1"]
+    row.update(update["1"])
+    assert row["doubanArt"] and not row.get("landscape")
+    assert row["images"] == [img, still]
+    previous = row["art"]
+    refreshed = seasons.parse_show(show, SID, 25, [1, 2], rows, FIXED)
+    assert refreshed["1"]["art"] == previous
+    assert not refreshed["1"].get("landscape")
+    assert refreshed["1"]["images"][0] == img
+    assert seasons._card({"images": [img]}) == {"doubanArt": True}
+    # Do not carry a previous matching decision across a changed premiere.
+    parts["seasons"][0]["premiereDate"] = "2023-01-01"
+    different = seasons.parse_show(show, SID, 25, [1, 2], rows, FIXED)
+    assert different["1"]["art"] != previous and different["1"]["landscape"]
+    assert not different["1"].get("rating")
+
+
+def test_square_source_uses_a_separate_portrait_even_if_catalog_calls_it_portrait():
+    # Header only. A misleading frame marker in an app segment is not the real image size.
+    app = b"\xff\xe0\x00\x0a\xff\xc0\x00\x08\x08\x00\x01\x00"
+
+    def header(w, h):
+        return (
+            b"\xff\xd8"
+            + app
+            + b"\xff\xc2\x00\x08\x08"
+            + h.to_bytes(2, "big")
+            + w.to_bytes(2, "big")
+            + b"\x03"
+        )
+
+    assert seasons._wide_image(header(400, 400))
+    assert seasons._wide_image(header(480, 320))
+    for raw in (header(210, 295), header(400, 400)[:-1], b"", b"\xff\xd8\xff\xe0\x00\x00"):
+        assert not seasons._wide_image(raw)
+    show = tv()
+    rows = seasons.parse_show(show, SID, 25, [1], {}, FIXED)
+    first = rows["1"]
+    first.update(douban="123", rating="9.1")
+    seasons.check_shape(first, header(400, 400))
+    assert first["landscape"] and first["retryPortrait"]
+    cover = "https://img9.doubanio.com/view/photo/m_ratio_poster/public/p1.jpg"
+    first.update(seasons._season_data(HIT, rows, [dict(names()[0], cover=cover)], 1, first))
+    assert first["images"] == [cover, IMG]
+    refreshed = seasons.parse_show(show, SID, 25, [1], rows, FIXED)
+    assert refreshed["1"]["art"] == first["art"] and refreshed["1"]["images"][0] == cover
+    assert not refreshed["1"].get("landscape") and not refreshed["1"].get("retryPortrait")
+    # A new, dedicated portrait supersedes a replacement for the older square image.
+    show["_embedded"]["seasons"][0]["image"]["medium"] = IMG.replace("100", "500")
+    newer = seasons.parse_show(show, SID, 25, [1], refreshed, FIXED)
+    assert newer["1"]["images"][0].endswith("/500.jpg")
