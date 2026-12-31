@@ -267,7 +267,12 @@ class Quark:
                 thumb = row.get("big_thumbnail") or row.get("thumbnail")
                 if row.get("category") == 1 and isinstance(thumb, str) and len(thumb) <= 8192:
                     self.thumbnails[str(row.get("fid"))] = thumb
-        return _page(result, page)
+        listing = _page(result, page)
+        for item, row in zip(listing["items"], result["data"]["list"], strict=True):
+            parent = row.get("pdir_fid")
+            if item["kind"] == "video" and isinstance(parent, str) and re.fullmatch(FID, parent):
+                item["parent"] = parent
+        return listing
 
     def channel_thumbnail(self, url):
         """Fetch a provider preview image and follow only its dedicated image CDN."""
@@ -408,6 +413,10 @@ class Quark:
             error="当前账号无法预览此视频，请在夸克客户端查看",
         )
         data = _object(result.get("data"))
+        from .quark_subtitles import embedded
+
+        self.play_name = html.unescape(str(data.get("file_name") or ""))[:1024]
+        self.play_tracks = embedded(data)
         candidates = {}
         for variant in data.get("video_list") or []:
             if not isinstance(variant, dict) or variant.get("accessable") is not True:
@@ -446,6 +455,10 @@ class Quark:
                         "height": height,
                         "width": width,
                         "bitrate": min(number(info.get("bitrate")), 1_000_000),
+                        "duration": min(number(info.get("duration")), 604800),
+                        "size": number(info.get("size")),
+                        "has_subtitles": isinstance(info.get("streams"), dict)
+                        and bool(info["streams"].get("subtitle_stream_list")),
                         "codec": codec
                         if codec in {"h264", "avc", "avc1", "vp9", "hevc", "h265", "av1"}
                         else "",

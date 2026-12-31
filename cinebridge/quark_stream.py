@@ -19,6 +19,8 @@ class Source:
     name: str
     mime: str
     playback: bool = True
+    duration: int = 0
+    bitrate: int = 0
     _playlist: tuple | None = field(init=False, default=None, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -35,12 +37,19 @@ def local_renditions(library, variants):
     """Return only the same-origin handle and allowlisted presentation fields."""
     choices = []
     for variant in variants:
-        source = Source(variant["url"], "preview", variant["mime"])
+        source = Source(
+            variant["url"],
+            "preview",
+            variant["mime"],
+            duration=variant.get("duration", 0),
+            bitrate=variant.get("bitrate", 0),
+        )
         key = library.issue("media", source, 4 * 3600)
         choices.append(
             {
                 "url": "/api/quark/media/" + key,
                 "mime": source.mime,
+                "lookahead": source.mime == quark.HLS or bool(source.duration or source.bitrate),
                 **{k: variant[k] for k in ("height", "width", "bitrate", "codec")},
             }
         )
@@ -107,7 +116,7 @@ def chunks(response, url, cookies, pool, valid, playback):
         response.close()
 
 
-def serve(source, key, part, byte_range, download, cookies, pool, valid):
+def serve(source, key, part, byte_range, download, cookies, pool, valid, buffer=None):
     if download and source.playback:
         raise HTTPException(403, "在线播放地址仅限预览")
     url, mime, name = source.url, source.mime, source.name
@@ -120,9 +129,17 @@ def serve(source, key, part, byte_range, download, cookies, pool, valid):
             return Response(quark.local_playlist(key, durations), media_type=mime, headers=headers)
         if part < 0 or part >= len(segments):
             raise HTTPException(404)
+        if buffer:
+            cached = buffer.segment(part, byte_range)
+            if cached is not None:
+                return cached
         url, name, mime = segments[part], "video.ts", "video/mp2t"
     elif part is not None:
         raise HTTPException(404)
+    elif buffer:
+        cached = buffer.progressive(byte_range)
+        if cached is not None:
+            return cached
 
     response = quark.open_stream(url, cookies, byte_range, pool=pool)
     if not valid():

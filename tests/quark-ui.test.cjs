@@ -138,7 +138,8 @@ function mockPlayer() {
     replaceChildren(o){this.options=[o];},add(o){this.options.push(o);},
     choose(value){this.value=value;this.dispatchEvent(new Event("change"));},
   });
-  const note={}, retry=new EventTarget(), bar={querySelector:k=>k==="select"?menu:k===".q-retry"?retry:note};
+  const note={}, retry=new EventTarget(), length=new EventTarget();
+  const bar={querySelector:k=>k==="select"?menu:k===".q-retry"?retry:k===".q-length-menu"?length:note};
   const storage=new Map();
   const locals={getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)};
   const context={window:{},localStorage:locals,navigator:{},AbortController,setTimeout,clearTimeout,
@@ -152,8 +153,34 @@ function mockPlayer() {
   ]});
   const mount=fields=>context.window.cueQuarkPlayer.mount({video,bar,signal:abort.signal,request,...fields});
   const loaded=()=>video.dispatchEvent(new Event("loadedmetadata"));
-  return {video,menu,storage,abort,mount,note,loaded};
+  return {video,menu,storage,abort,mount,note,loaded,length};
 }
+
+test("buffer preference is numeric and stops on quality change or close",async()=>{
+  const {video,menu,storage,abort,mount,loaded,length}=mockPlayer();
+  const sent=[];
+  const post=async(path,body)=>{sent.push({path,...body});return {bytes:0};};
+  const request=async()=>({qualities:[1080,720].map(height=>({
+    height,mime:"video/mp4",url:"/api/quark/media/q"+height,lookahead:true
+  }))});
+  mount({autoplay:true,post,request});
+  await flush(); loaded();
+  assert.equal(length.value,"180");
+  assert.equal(sent[0].id,"q1080");
+  assert.equal(sent[0].seconds,180);
+  length.value="300";length.dispatchEvent(new Event("change"));
+  await flush();
+  assert.equal(sent.at(-1).seconds,300);
+  video.pause();await flush();
+  assert.equal(sent.at(-1).paused,true);
+  menu.choose("720");await flush();
+  assert.ok(sent.some(b=>b.id==="q1080" && b.seconds===0));
+  assert.equal(sent.at(-1).id,"q720");
+  assert.equal(sent.at(-1).seconds,300);
+  assert.deepEqual([...storage.values()],["300","720"]);
+  abort.abort();await flush();
+  assert.equal(sent.at(-1).seconds,0);
+});
 
 test("changing quality preserves playhead, speed and pause, and stores only height",async()=>{
   const {video,menu,storage,abort,mount,loaded}=mockPlayer();
@@ -520,4 +547,118 @@ test("browser without a native bridge keeps the existing copy-only Quark option"
   assert.deepEqual(d.copied,[d.magnet]);
   assert.deepEqual(d.requests,["/api/quark/targets"]);
   assert.deepEqual(d.posted,[]);
+});
+
+function captions() {
+  const js=fs.readFileSync(path.join(__dirname,"../cinebridge/static/quark-subtitles.js"),"utf8");
+  const context={window:{},AbortController,Intl,TextDecoder,
+    VTTCue:class{constructor(startTime,endTime,text){Object.assign(this,{startTime,endTime,text});}},
+    Option:class{constructor(label,value){this.label=label;this.value=value;}}};
+  vm.runInNewContext(js,context);
+  return context.window.cueSubtitles;
+}
+
+test("SRT, WebVTT and ASS preserve timing and remove markup",()=>{
+  const {parse}=captions();
+  const rows=s=>JSON.parse(JSON.stringify(parse(s)));
+  assert.deepEqual(rows("\ufeff1\r\n00:02:21,000 --> 00:02:22,400\r\n<i>示例</i>\r\nExample\r\n"),
+    [[141,142.4,"示例\nExample"]]);
+  assert.deepEqual(rows("WEBVTT\n\n00:01.500 --> 00:03.600 align:center\n<b>测试</b>\n"),[[1.5,3.6,"测试"]]);
+  assert.deepEqual(rows("[Events]\nFormat: Layer, Start, End, Text\nDialogue: 0,0:00:03.00,0:00:06.30,{\\b1}中文\\NHello, world"),
+    [[3,6.3,"中文\nHello, world"]]);
+  assert.throws(()=>parse("00:03.000 --> 00:02.000\nbad"),/empty/);
+});
+
+test("bilingual output follows real overlaps with Chinese above English",()=>{
+  const {combine}=captions();
+  const out=combine([[1,4,"甲"],[4,6,"乙"]],[[2,3,"A"],[3.5,5,"B"]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(out)),
+    [[1,2,"甲"],[2,3,"甲\nA"],[3,3.5,"甲"],[3.5,4,"甲\nB"],[4,5,"乙\nB"],[5,6,"乙"]]);
+});
+
+function subtitlePlayer(rows, {hard=false,read}={}) {
+  const menu=Object.assign(new EventTarget(),{
+    replaceChildren(...options){this.options=options;},add(opt){this.options.push(opt);},
+    choose(value){this.value=value;this.dispatchEvent(new Event("change"));},
+  });
+  const output={};
+  const tools=Object.assign(new EventTarget(),{hidden:true,querySelector:()=>output});
+  const clock=Object.assign(new EventTarget(),{setAttribute(name,value){this[name]=value;}});
+  const widgets={".q-cc-menu":menu,".q-cc-clock":clock,".q-cc-file":new EventTarget(),
+    ".q-cc-tools":tools,".q-cc-note":{}};
+  const bar={querySelector:s=>widgets[s]};
+  const video=Object.assign(new EventTarget(),{
+    textTracks:Object.assign([],{addEventListener(){}}),currentTime:1,
+    addTextTrack(kind,label,language){
+      const track={kind,label,language,cues:[],addCue(cue){this.cues.push(cue);},
+        removeCue(cue){this.cues.splice(this.cues.indexOf(cue),1);}};
+      this.textTracks.push(track);return track;
+    },
+  });
+  const calls=[];
+  const post=async(path,{track})=>{
+    if (path==="subtitles") return {tracks:rows,hard};
+    calls.push(track);
+    return {text:read?await read(track):"1\n00:00:01,000 --> 00:00:02,500\n"+(track?"Hello":"你好")};
+  };
+  const abort=new AbortController();
+  const controls=captions().mount({video,bar,signal:abort.signal,post});
+  return {menu,clock,tools,calls,video,controls,abort};
+}
+
+test("one native bilingual file wins, failure falls back to Chinese and hard subs suppress overlays",async()=>{
+  const tracks=[{language:"zh-Hans",label:"简体中文",index:0},{language:"zh",label:"中英双语",index:1}];
+  const p=subtitlePlayer(tracks);
+  await p.controls.discover("id");await flush();
+  assert.deepEqual(p.calls,[1]);
+  assert.equal(p.menu.options[0].label,"自动 · 中英双语");
+  p.abort.abort();
+  const failed=subtitlePlayer(tracks,{read:async i=>i?"bad":"00:01.000 --> 00:02.000\n替代"});
+  await failed.controls.discover("id");await flush();
+  assert.deepEqual(failed.calls,[1,0]);
+  assert.equal(failed.video.textTracks[0].cues[0].text,"替代");
+  failed.abort.abort();
+  const hard=subtitlePlayer(tracks,{hard:true});
+  await hard.controls.discover("id");await flush();
+  assert.deepEqual(hard.calls,[]);
+  assert.equal(hard.menu.options[0].label,"画面自带");
+  hard.abort.abort();
+});
+
+test("embedded windows combine, keep sync panel and respect an explicit off choice",async()=>{
+  const p=subtitlePlayer([]);
+  await p.controls.discover("id");
+  p.controls.embedded({zh:[[1,3,"甲"]],en:[[1,3,"Hello"]]});
+  await flush();
+  assert.equal(p.video.textTracks[0].cues[0].text,"甲\nHello");
+  p.clock.dispatchEvent(new Event("click"));
+  assert.equal(p.tools.hidden,false);
+  p.controls.embedded({zh:[[3,5,"乙"]],en:[[3,5,"Test"]]});
+  await flush();
+  assert.equal(p.tools.hidden,false);
+  assert.equal(p.video.textTracks.length,1);
+  assert.equal(p.video.textTracks[0].cues.length,2);
+  p.menu.choose("timed-en");await flush();
+  assert.equal(p.video.textTracks[0].cues[0].text,"Hello");
+  p.menu.choose("off");
+  p.controls.embedded({zh:[[5,7,"丙"]],en:[[5,7,"C"]]});
+  await flush();
+  assert.equal(p.video.textTracks[0].mode,"disabled");
+  assert.equal(p.menu.value,"off");
+  p.abort.abort();
+});
+
+test("late caption read never overrides manual off or a closed drawer",async()=>{
+  for (const exit of ["off","abort"]) {
+    let release;
+    const p=subtitlePlayer([{language:"zh",label:"中文",index:0}],{
+      read:()=>new Promise(resolve=>{release=resolve;}),
+    });
+    await p.controls.discover("id");
+    if (exit==="abort") p.abort.abort();else p.menu.choose("off");
+    release("00:01.000 --> 00:02.000\n测试");
+    await flush();
+    assert.equal(p.video.textTracks.length,0);
+    p.abort.abort();
+  }
 });

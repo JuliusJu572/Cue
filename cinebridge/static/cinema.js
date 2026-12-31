@@ -486,7 +486,7 @@ window.createCueCinema = function ({
       if (!current(owner)) return;
       if (correction) matchForm({item,prev});
       else if (series(item)) detail(item, prev,season,issueQuery || undefined);
-      else play(item, mostRecent(item.files) || item.files[0], prev);
+      else await preferredPlay(item, mostRecent(item.files) || item.files[0], prev);
     } catch (err) {
       if (current(owner)) get(".drawer-body").innerHTML = '<p id="cinema-error" class="help q-center" role="alert"></p>';
       fail(owner,err);
@@ -753,7 +753,35 @@ window.createCueCinema = function ({
     } finally { owner.waiting = false; }
   }
 
-  function play(item, file, prev) {
+  function sameCut(item, file, other) {
+    return !creator(item) && file.duration>0 && file.duration===other.duration &&
+      file.quality && file.quality===other.quality && (!series(item) ||
+        (file.episode && file.episode===other.episode && episodeId(file)===episodeId(other)));
+  }
+
+  async function preferredPlay(item, file, prev) {
+    if (!file) return;
+    const others=item.files.filter(f=>f.fid!==file.fid && sameCut(item,file,f));
+    if (!others.length) return play(item,file,prev);
+    const owner=show("loading",item.title,
+      `<div class="q-busy" role="status"><span></span>正在匹配双语版本…</div>`,{prev});
+    const probe=new AbortController();
+    owner.controller.signal.addEventListener("abort",()=>probe.abort(),{once:true});
+    const limit=setTimeout(()=>probe.abort(),5500);
+    let selected=file;
+    try {
+      const result=await post(pathFor(item)+"/subtitle-versions",{fid:file.fid},probe.signal);
+      if (!current(owner)) return;
+      item.subtitleLabels={...item.subtitleLabels,...result.labels};
+      selected=others.find(f=>f.fid===result.fid && result.labels?.[f.fid]==="中英双语") || file;
+    } catch (err) {
+      if (err.status===401) return fail(owner,err);
+      // A timed-out or unsupported track probe must not block normal playback.
+    } finally { clearTimeout(limit); }
+    if (current(owner)) play(item,selected,prev,file.progress?.at || 0,selected!==file ? file : null);
+  }
+
+  function play(item, file, prev, initial=file?.progress?.at, fallback=null) {
     if (!file) return;
     const versions = series(item) ? item.files.filter(f => episodeId(f) === episodeId(file)) : item.files;
     const episodes = series(item) ? orderedEpisodes(item) : [];
@@ -771,7 +799,7 @@ window.createCueCinema = function ({
       ${versions.length > 1 ? `<label class="q-line cinema-version"><span class="drawer-sub">版本</span>
         <select class="select" aria-label="切换播放版本" id="cinema-version">
         ${versions.map((f,n) => `<option value="${esc(f.fid)}" ${file === f ? "selected" : ""}>
-          ${esc(dots([`版本 ${n+1}`,f.quality,formatBytes(f.size)]))}</option>`).join("")}</select></label>` : ""}
+          ${esc(dots([`版本 ${n+1}`,f.quality,item.subtitleLabels?.[f.fid],formatBytes(f.size)]))}</option>`).join("")}</select></label>` : ""}
       <details class="cinema-source"><summary>网盘文件</summary><p class="help">${esc([file.folder,file.name].filter(Boolean).join(" / "))}</p></details>
       ${localLabel(item,file)}
       ${detailsHtml(item,true)}`, {prev, state:{item,file,season:file.season}});
@@ -793,8 +821,13 @@ window.createCueCinema = function ({
     });
     const signal = owner.controller.signal;
     window.cueQuarkPlayer.mount({
-      video, bar:get(".q-quality"), signal, autoplay:true, initial:file.progress?.at,
-      request:() => post("play", {fid:file.fid},signal),
+      video, bar:get(".q-quality"), signal, autoplay:true, initial,
+      post, request:() => post("play", {fid:file.fid,parent:file.parent},signal),
+      onUnavailable:() => {
+        if (!fallback || !current(owner) || p.started) return false;
+        play(item,fallback,prev,initial);
+        return true;
+      },
       beforeChange:() => {
         if (player !== p) return;
         remember(video.ended);
@@ -1019,7 +1052,11 @@ window.createCueCinema = function ({
     }
     if (input.id === "cinema-online") form.online = input.checked;
     if (input.id === "cinema-season") detail(item,prev,Number(input.value));
-    if (input.id === "cinema-version") play(item,item.files.find(f => f.fid === input.value),prev);
+    if (input.id === "cinema-version") {
+      const file=item.files.find(f=>f.fid===input.value);
+      const at=player?.started && file && sameCut(item,player.file,file) ? player.video.currentTime : undefined;
+      play(item,file,prev,at);
+    }
   });
   root.addEventListener("click", e => {
     const b = e.target.closest("[data-wall]");
@@ -1037,7 +1074,7 @@ window.createCueCinema = function ({
       case "open": void open(value,page); break;
       case "fix": void open(value,page,true); break;
       case "more": page.limit += 50; listRows(); break;
-      case "play": void play(item,item.files.find(f => f.fid === value),asDetail(page)); break;
+      case "play": void preferredPlay(item,item.files.find(f => f.fid === value),asDetail(page)); break;
       case "restoreLabel": void saveLabel(page,true); break;
       case "episodes": detail(item,prev?.mode === "detail" ? prev.prev : prev,page.season,prev?.issueQuery); break;
       case "tags": editTags(item,asDetail(page)); break;

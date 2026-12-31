@@ -111,10 +111,11 @@ window.createQuarkLibrary = function ({ root, api, esc, formatBytes, showToast, 
       if (video && q.preview.file.kind === "video") {
         q.playback = new AbortController();
         const signal = q.playback.signal;
-        const fid = q.preview.file.fid;
+        const {fid,parent} = q.preview.file;
         window.cueQuarkPlayer.mount({
           video, bar:get(".q-quality"), signal,
-          request:() => api("/api/quark/play",{method:"POST", body:{fid}, signal}),
+          post:(route,body,s) => api("/api/quark/"+route,{method:"POST",body,signal:s}),
+          request:() => api("/api/quark/play",{method:"POST", body:{fid,parent}, signal}),
           onAuth:() => { authChanged(false); open(); },
         });
       }

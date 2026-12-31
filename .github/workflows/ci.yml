@@ -20,6 +20,7 @@ jobs:
       - run: node --check cinebridge/static/quark.js
       - run: node --check cinebridge/static/quark-discovery.js
       - run: node --check cinebridge/static/quark-player.js
+      - run: node --check cinebridge/static/quark-subtitles.js
       - run: node --check cinebridge/static/quark-targets.js
       - run: node --check cinebridge/static/cinema.js
       - run: node --check cinebridge/static/quark-batch.js

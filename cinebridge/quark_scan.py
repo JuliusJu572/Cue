@@ -122,7 +122,7 @@ def scan(fetch, roots=None, *, pinned=(), tick=lambda stats: None, retry=lambda:
             loose.add(root["folder"])
         pending.append((root["folder"], root, ()))
 
-    def collect(row, root, path):
+    def collect(row, root, path, parent):
         name = row["name"]
         if row["kind"] != "video" and not VIDEO_SUFFIX.search(name):
             return
@@ -145,6 +145,7 @@ def scan(fetch, roots=None, *, pinned=(), tick=lambda stats: None, retry=lambda:
         videos.append(
             {
                 **row,
+                "parent": parent,
                 "path": list(relative),
                 "source": root["folder"],
                 "family": group,
@@ -165,7 +166,7 @@ def scan(fetch, roots=None, *, pinned=(), tick=lambda stats: None, retry=lambda:
                 name = row["name"].strip()
                 if row["kind"] != "folder":
                     if not PRIVATE.search(name):
-                        collect(row, {"name": "网盘根目录", "kind": "auto", "folder": "0"}, ())
+                        collect(row, {"name": "网盘根目录", "kind": "auto", "folder": "0"}, (), "0")
                     continue
                 if name.startswith(".") or EXTRA.fullmatch(name) or row["fid"] in preferred:
                     continue
@@ -214,7 +215,7 @@ def scan(fetch, roots=None, *, pinned=(), tick=lambda stats: None, retry=lambda:
                     else:
                         pending.append((row["fid"], root, (*path, name)))
                 else:
-                    collect(row, root, path)
+                    collect(row, root, path, directory)
     except ScanLimit:
         stats["limited"] = True
     tick(stats.copy())

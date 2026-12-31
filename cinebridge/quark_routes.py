@@ -6,13 +6,13 @@ import re
 import secrets
 import threading
 import time
-from typing import Annotated
+from typing import Annotated, Literal
 
 from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import quark, quark_batch, quark_fill, quark_stream
+from . import quark, quark_batch, quark_buffer, quark_fill, quark_stream, quark_subtitles
 from .core import parse_host_header
 from .quark_channel import Channels, mount_channel
 from .quark_cinema import Cinema
@@ -113,6 +113,22 @@ class Open(Body):
     fid: Fid
 
 
+class Play(Open):
+    parent: Fid | None = None
+
+
+class SubtitleRead(Identifier):
+    track: int = Field(ge=0, le=23)
+
+
+class Buffer(Identifier):
+    seconds: Literal[0, 60, 180, 300]
+    paused: bool = False
+    seeking: bool = False
+    managed: bool = False
+    position: float = Field(default=0, ge=0, le=604800, allow_inf_nan=False)
+
+
 class QuarkLibrary:
     """Serialize session rotation, QR handoff and single-use transfer confirmations."""
 
@@ -121,6 +137,7 @@ class QuarkLibrary:
         self.lock = threading.RLock()
         self.pending = None
         self.keys = {}
+        self.buffers = {}
         self.epoch = 0
         self._pool = None
         self.pages = {}
@@ -140,6 +157,17 @@ class QuarkLibrary:
         self.page_version += 1
         self.pages.clear()
 
+    def release_buffers(self):
+        for window in self.buffers.values():
+            window.close()
+        self.buffers.clear()
+
+    def active_buffer(self, key):
+        window = self.buffers.get(key)
+        if window and window.idle:
+            self.buffers[key] = window = window.resume()
+        return window
+
     def close(self):
         self.channel.stop()
         self.cinema.stop()
@@ -148,6 +176,7 @@ class QuarkLibrary:
             self.epoch += 1
             self.invalidate_pages()
             self.keys.clear()
+            self.release_buffers()
             if self._pool is not None:
                 self._pool.close()
                 self._pool = None
@@ -157,6 +186,7 @@ class QuarkLibrary:
         self.invalidate_pages()
         self.pending = None
         self.keys.clear()
+        self.release_buffers()
         self.epoch += 1
         self.cinema.clear()
         self.channel.clear()
@@ -497,13 +527,32 @@ def attach_quark(app, store, guard_demo):
                 return {"status": state}
 
     @router.post("/play")
-    def play(body: Open):
+    def play(body: Play):
         with library.reader() as (client, epoch):
             variants = client.play(body.fid)
         with library.lock:
             if library.epoch != epoch:
                 raise HTTPException(401, "请重新连接网盘")
-            return quark_stream.local_renditions(library, variants)
+            result = quark_stream.local_renditions(library, variants)
+            tracks = quark_subtitles.Captions(
+                body.fid, body.parent, getattr(client, "play_name", ""), getattr(client, "play_tracks", [])
+            )
+            result["subtitles"] = library.issue("subtitles", tracks, 4 * 3600)
+            return result
+
+    @router.post("/subtitles")
+    def subtitles(body: Identifier):
+        with library.reader() as (client, epoch):
+            with library.lock:
+                tracks = library.resolve(body.id, "subtitles")
+            return tracks.discover(client)
+
+    @router.post("/subtitles/read")
+    def read_subtitle(body: SubtitleRead):
+        with library.reader() as (client, epoch):
+            with library.lock:
+                tracks = library.resolve(body.id, "subtitles")
+            return tracks.read(client, body.track)
 
     @router.post("/open")
     def open_file(body: Open):
@@ -513,6 +562,46 @@ def attach_quark(app, store, guard_demo):
             key = library.issue("media", quark_stream.Source(url, name, mime, False), 4 * 3600)
             return {"url": "/api/quark/media/" + key, "mime": mime}
 
+    @router.post("/buffer")
+    def buffer(body: Buffer):
+        with library.lock:
+            key = body.id
+            if not body.seconds:
+                if window := library.buffers.pop(key, None):
+                    window.close()
+                return {"bytes": 0}
+            source = library.resolve(key, "media")
+            if not source.playback:
+                raise HTTPException(403, "仅对播放中的视频预读")
+            library.active_buffer(key)
+            for k, window in list(library.buffers.items()):
+                if (
+                    window.closed
+                    or (k != key and window.expires <= time.monotonic())
+                    or k not in library.keys
+                ):
+                    window.close()
+                    del library.buffers[k]
+            if key not in library.buffers:
+                if len(library.buffers) >= 2:
+                    return {"bytes": 0}
+                session = library.read()
+                if not session:
+                    raise HTTPException(401, "请先扫码连接夸克网盘")
+                epoch = library.epoch
+                expires = library.keys[key][0]
+                library.buffers[key] = quark_buffer.Window(
+                    source,
+                    session["cookies"],
+                    library.pool(),
+                    lambda: library.epoch == epoch and key in library.keys and time.monotonic() < expires,
+                )
+            window = library.buffers[key]
+        result = window.update(body.seconds, body.paused, body.seeking, body.position, body.managed)
+        if not window.valid():
+            raise HTTPException(401, "请重新连接网盘")
+        return result
+
     @router.get("/media/{key}")
     def media(request: Request, key: Fid, download: bool = False, part: int | None = None):
         byte_range = request.headers.get("range", "")
@@ -521,6 +610,7 @@ def attach_quark(app, store, guard_demo):
         with library.connected() as (client, _):
             source = library.resolve(key, "media")
             epoch, pool = library.epoch, library.pool()
+            buffer = library.active_buffer(key)
         return quark_stream.serve(
             source,
             key,
@@ -530,6 +620,7 @@ def attach_quark(app, store, guard_demo):
             client.cookies,
             pool,
             lambda: epoch == library.epoch,
+            buffer,
         )
 
     mount_targets(router, store, app.state.engine)

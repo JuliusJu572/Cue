@@ -24,6 +24,10 @@
 .cinema-start { padding: 14px 0; }
 .cinema-version { margin: 4px 0 10px; }
 .cinema-version .select { min-width: 0; flex: 1; text-overflow: ellipsis; }
+@media (max-width: 360px) {
+  .cinema-version > .drawer-sub { display: none; }
+  .cinema-body .cinema-version .select { width: 100%; min-height: 36px; padding-inline: 6px; font-size: 14px; }
+}
 .cinema-source { color: var(--ink-soft); font-size: 12px; margin-bottom: 12px; }
 .cinema-source summary { cursor: pointer; }
 .cinema-source .help { padding-top: 6px; }

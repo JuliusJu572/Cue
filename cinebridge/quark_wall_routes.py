@@ -60,6 +60,10 @@ class SeasonLookup(Body):
     retry: bool = False
 
 
+class Edition(Body):
+    fid: Fid
+
+
 class Progress(Body):
     fid: Fid
     seconds: float = Field(ge=0, le=604800)
@@ -97,6 +101,10 @@ def mount_wall(router, cinema):
     @router.get("/library/item/{uid}")
     def item(uid: Uid):
         return cinema.item(uid)
+
+    @router.post("/library/item/{uid}/subtitle-versions")
+    def subtitle_versions(uid: Uid, body: Edition):
+        return cinema.subtitle_versions(uid, body.fid)
 
     @router.post("/library/item/{uid}/seasons")
     def seasons(uid: Uid, body: SeasonLookup | None = None):

@@ -11,7 +11,7 @@ from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
 
 from . import quark_metadata as metadata
-from . import quark_seasons, quark_tags
+from . import quark_seasons, quark_subtitles, quark_tags
 from . import quark_sources as sources
 from .connectors import fetch_poster
 from .quark import Quark
@@ -22,6 +22,7 @@ from .quark_titles import flag_conflicts, norm, quality, recognize, sort_files
 
 CATALOG_KEY = "quark_cinema_v1"
 WATCH_KEY = "quark_progress_v1"
+CAPTION_KEY = "quark_caption_choices_v1"
 REFRESH_SECONDS = 12 * 3600
 NEGATIVE_TTL = 3 * 86400
 
@@ -109,7 +110,7 @@ def retain_episode_imports(entries, prior, files):
             if assigned:
                 assigned["files"] = [x for x in assigned["files"] if x["fid"] != f["fid"]]
             path = " / ".join(filter(None, [raw.get("root_name"), *map(norm, raw["path"])]))
-            target["files"].append(dict(f, folder=path or f["folder"]))
+            target["files"].append(dict(f, folder=path or f["folder"], parent=raw.get("parent")))
         sort_files(target)
     entries[:] = [e for e in entries if e["files"]]
 
@@ -268,6 +269,7 @@ class Cinema:
         self._data = None
         self.items = {}
         self.history = {}
+        self.captions = {}
         self.revision = secrets.token_hex(8)
         self.options = OrderedDict()
         self.seasons = quark_seasons.SeasonCatalog(self)
@@ -287,6 +289,7 @@ class Cinema:
             )
             self.items = {e["id"]: e for e in self._data["items"]}
             self.history = _load(self.store, WATCH_KEY, {})
+            self.captions = _load(self.store, CAPTION_KEY, {})
             with self.store.db() as db:
                 db.execute("CREATE TABLE IF NOT EXISTS quark_art (ref TEXT PRIMARY KEY, value BLOB NOT NULL)")
         return self._data
@@ -304,12 +307,13 @@ class Cinema:
             self._data = None
             self.items = {}
             self.history = {}
+            self.captions = {}
             self.seasons.jobs.clear()
             self.options.clear()
             self.status = {"state": "idle"}
             self.changed()
             with self.store.db() as db:
-                db.execute("DELETE FROM settings WHERE key IN (?,?)", (CATALOG_KEY, WATCH_KEY))
+                db.execute("DELETE FROM settings WHERE key IN (?,?,?)", (CATALOG_KEY, WATCH_KEY, CAPTION_KEY))
                 db.execute("DROP TABLE IF EXISTS quark_art")
 
     def _lookup(self, uid):
@@ -388,6 +392,78 @@ class Cinema:
                 "online": self._data["online"] and section(e) != "creator",
             }
 
+    def subtitle_versions(self, uid, fid):
+        """Select an equivalent copy only on automatic opens. Never write watch progress here."""
+        with self.lock:
+            item = self._view(uid)
+            base = next((f for f in item["files"] if f["fid"] == fid), None)
+            if not base:
+                raise ValueError("请选择片库中的文件")
+            result = {"fid": fid, "labels": {}}
+            serial = item["kind"] == "series"
+            if (
+                section(item) == "creator"
+                or not base["quality"]
+                or not base["duration"]
+                or (serial and not base.get("episode"))
+            ):
+                return result
+            fields = ("quality", "duration") + (("season", "episode", "slot") if serial else ())
+            others = [
+                f for f in item["files"] if f["fid"] != fid and all(f.get(k) == base.get(k) for k in fields)
+            ]
+            if not others:
+                return result
+            epoch = self.library.epoch
+            candidates = [base, *others]
+            labels = result["labels"]
+            for f in candidates:
+                hit = self.captions.get(f["fid"])
+                if hit and hit["size"] == f["size"] and hit["expires"] > time.time():
+                    labels[f["fid"]] = hit["label"]
+
+        # Search all known equivalents. File names only determine probe order,
+        # never a switch. Bound new requests and keep going on subsequent opens.
+        others.sort(
+            key=lambda f: (
+                labels.get(f["fid"]) != "中英双语",
+                quark_subtitles.language(f["name"])[1] != "中英双语",
+            )
+        )
+        deadline, remaining = time.monotonic() + 5, 4
+        for f in [base, *others]:
+            key = f["fid"]
+            if key not in labels:
+                if not remaining or time.monotonic() >= deadline:
+                    continue
+                remaining -= 1
+                try:
+                    with self.library.reader() as (client, session):
+                        if session != epoch:
+                            break
+                        label = quark_subtitles.edition_label(client, f, deadline)
+                except ValueError:
+                    continue
+                with self.lock:
+                    if self.library.epoch != epoch:
+                        raise HTTPException(401, "请重新连接网盘")
+                    labels[key] = label
+                    self.captions.pop(key, None)
+                    self.captions[key] = {
+                        "label": label,
+                        "size": f["size"],
+                        "expires": int(time.time()) + 6 * 3600,
+                    }
+                    if len(self.captions) > 512:
+                        self.captions = dict(list(self.captions.items())[-384:])
+                    self.store.set_setting(CAPTION_KEY, _serialize(self.store, self.captions))
+            if labels.get(key) == "中英双语":
+                result["fid"] = key
+                break
+        if epoch != self.library.epoch:
+            raise HTTPException(401, "请重新连接网盘")
+        return result
+
     def info(self, uid):
         with self.lock:
             item = self._lookup(uid)
@@ -432,6 +508,8 @@ class Cinema:
             if any(row["fid"] == f["fid"] for entry in self.items.values() for f in entry["files"]):
                 return False
             file = {k: row.get(k, 0) for k in ("fid", "name", "duration", "size", "width", "height")}
+            if row.get("parent"):
+                file["parent"] = row["parent"]
             file.update(
                 folder=job["path"],
                 season=gap["season"],

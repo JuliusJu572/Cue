@@ -1,16 +1,34 @@
 "use strict";
 
-// Shared by the poster wall and file previews. Only the numeric quality preference
-// is saved in the browser, never a file identifier or a provider URL.
+// Shared by the poster wall and file previews. Only numeric preferences
+// are saved in the browser, never a file identifier or a provider URL.
 (() => {
   const HLS = "application/vnd.apple.mpegurl";
   const PREF = "cue.quark.playback.height";
+  const LENGTH = "cue.quark.playback.buffer";
+  function bufferPreference() {
+    try {
+      const n=Number(localStorage.getItem(LENGTH));
+      if ([60,180,300].includes(n)) return n;
+    } catch { /* Use the default. */ }
+    return 180;
+  }
   const controls = `<div class="q-quality">
     <label class="q-line"><span class="drawer-sub">画质</span>
       <select class="select num" aria-label="播放画质" disabled><option>自动</option></select>
     </label>
+    ${window.cueSubtitles?.markup || ""}
+    <label class="q-line q-length" title="目标预读时长。实际缓冲量随网速、画质和可用内存变化。">
+      <span class="drawer-sub">缓冲</span>
+      <select class="select num q-length-menu" aria-label="目标缓冲时长">
+        <option value="60">1 分钟</option>
+        <option value="180" selected>3 分钟</option>
+        <option value="300">5 分钟</option>
+      </select>
+    </label>
     <span class="drawer-sub num q-buffer">正在连接夸克…</span>
     <button class="text-link q-retry" type="button" hidden>重试</button>
+    ${window.cueSubtitles?.detail || ""}
   </div>`;
 
   function preference() {
@@ -67,17 +85,28 @@
     return pending;
   }
 
-  async function attach(video, q, at, start, signal, fail) {
-    if (q.mime !== HLS || video.canPlayType(q.mime)) {
+  async function engine(video,q,nativeOnly) {
+    if (q.mime!==HLS) return;
+    const native=video.canPlayType(HLS);
+    // Desktop MediaSource starts at the requested VOD fragment and honours
+    // the user's buffer target. Retain native playback on mobile and on error.
+    if (native && (nativeOnly || !window.MediaSource || navigator.maxTouchPoints>1)) return;
+    try {
+      const Hls=await library();
+      if (Hls?.isSupported()) return Hls;
+    } catch { /* The built-in player can still handle HLS on Safari. */ }
+    if (!native) throw new Error("HLS");
+  }
+
+  function attach(video, q, at, start, signal, fail, seconds, Hls) {
+    if (!Hls) {
       video.src = q.url;
       return;
     }
-    const Hls = await library();
-    if (signal.aborted) return;
-    if (!Hls?.isSupported()) throw new Error("HLS");
     const player = new Hls({
       enableWorker: false, lowLatencyMode: false, emeEnabled: false,
-      maxBufferLength: 50, maxMaxBufferLength: 65, maxBufferSize: 40 * 1024 * 1024,
+      preferManagedMediaSource:false,
+      maxBufferLength: seconds, maxMaxBufferLength: seconds, maxBufferSize: 80 * 1024 * 1024,
       backBufferLength: 25, startPosition: at, autoStartLoad: start,
     });
     signal.addEventListener("abort", () => player.destroy(), {once:true});
@@ -93,6 +122,7 @@
     });
     player.loadSource(q.url);
     player.attachMedia(video);
+    return player;
   }
 
   function ahead(video) {
@@ -103,24 +133,55 @@
     }
     return 0;
   }
-  function mount({video, bar, request, signal, autoplay = false, initial = 0,
-    beforeChange = () => {}, onAuth = () => {}}) {
+  function mount({video, bar, request, signal, post, autoplay = false, initial = 0,
+    beforeChange = () => {}, onAuth = () => {}, onUnavailable = () => false}) {
     const menu = bar.querySelector("select");
     const note = bar.querySelector(".q-buffer");
     const retry = bar.querySelector(".q-retry");
+    const subtitles = window.cueSubtitles?.mount({video,bar,signal,post});
+    const lengthMenu=bar.querySelector(".q-length-menu");
+    let target=bufferPreference(), bytes=0, hls, heartbeat=0, managed=false, nativeOnly=false;
+    let activeKey="", outstanding;
     let list = [], selected, fixed = preference(), stream, timer, loading = false;
     let at = Math.max(0, initial || 0), speed = video.playbackRate, wantsPlay = autoplay;
-    let ready = false, failed = false, lastStall = 0, playing = false, lastCheck = 0;
+    let ready = false, failed = false, lastStall = 0, playing = false, lastCheck = 0, everPlayed=false;
     const rejected = new Set();
     const say = text => { if (note.textContent !== text) note.textContent = text; };
     const nextLower = () => list.find(q => q.height < selected.height && !rejected.has(q.url));
     const clear = () => { clearTimeout(timer); timer = null; };
+    async function updateWindow(paused = video.paused) {
+      if (!activeKey || signal.aborted) return;
+      const key=activeKey;
+      heartbeat=Date.now();
+      outstanding?.abort();
+      const owner=outstanding=new AbortController();
+      try {
+        const data=await post("buffer",{id:key,seconds:target,paused,seeking:!!video.seeking,managed,
+          position:Math.max(0,video.currentTime || 0)},owner.signal);
+        if (activeKey===key && !owner.signal.aborted) {
+          bytes=data.bytes || 0;
+          subtitles?.embedded(data.embedded);
+          status();
+        }
+      } catch { /* Plain streaming remains usable if read-ahead isn't available. */ }
+    }
+    function stopWindow() {
+      outstanding?.abort();
+      bytes=0;
+      hls=null;
+      if (!activeKey) return;
+      const id=activeKey;
+      activeKey="";
+      // A separate, same-origin request can finish after the drawer is gone.
+      void post("buffer",{id,seconds:0}).catch(()=>{});
+    }
     const unload = () => {
       clear();
       stream?.abort();
       video.pause();
       video.removeAttribute("src");
       video.load();
+      stopWindow();
     };
     signal.addEventListener("abort", unload, {once:true});
 
@@ -142,7 +203,11 @@
       const seconds = ahead(video);
       // Some native HLS engines expose the seekable VOD window as buffered.
       // Do not present the entire film duration as already downloaded.
-      say(seconds && (selected.mime !== HLS || seconds <= 90) ? `已缓冲 ${seconds} 秒` : "正在播放");
+      const valid=seconds && (selected.mime!==HLS || seconds <= target+25);
+      const aheadText=bytes>=1024*1024 ? `预读 ${Math.floor(bytes/(1024*1024))} MB` : "";
+      const text=valid ? `已缓冲 ${seconds} 秒` : "正在播放";
+      say(aheadText ? `${text} · ${aheadText}` : text);
+      note.title="缓冲量来自播放器，预读量为本机额外准备的连续数据。";
     }
 
     function waitForBuffer() {
@@ -162,13 +227,15 @@
           say(lower ? "缓冲较慢，可降低画质" : "正在缓冲，可重试");
           retry.hidden = false;
         }
-      }, !playing ? 8000 : repeated ? 1800 : 4500);
+      }, !playing ? selected?.mime===HLS ? 23000 : 15000 : video.seeking ? 12000 : repeated ? 5000 : 9000);
     }
 
     function problem(text) {
       if (signal.aborted || failed) return;
+      if (!everPlayed && onUnavailable()) return;
       clear();
       failed = true;
+      stopWindow();
       say(text);
       retry.hidden = false;
     }
@@ -192,6 +259,10 @@
       say(automatic ? `正在切换至 ${pixels(q)}…` : "正在加载…");
       const fail = reason => {
         if (token.aborted || failed) return;
+        if (managed && !nativeOnly && video.canPlayType(HLS)) {
+          nativeOnly=true;
+          return void switchTo(q);
+        }
         rejected.add(q.url);
         const fallback = nextLower() || list.find(v => !rejected.has(v.url));
         if (!fixed && fallback) void switchTo(fallback, true);
@@ -210,11 +281,14 @@
       listen("play", () => {
         if (video.paused) return;
         wantsPlay = true;
+        video.preload = "auto";
+        void updateWindow(false);
         if (video.readyState < 3) waitForBuffer();
       });
       listen("playing", () => {
         clear();
-        playing = true;
+        everPlayed = playing = true;
+        void updateWindow(false);
         failed = false;
         retry.hidden = true;
         status();
@@ -223,21 +297,39 @@
         if (!video.paused || video.error || failed) return;
         clear();
         wantsPlay = false;
+        void updateWindow(true);
         status();
       });
-      listen("ended", () => { clear(); wantsPlay = false; status(); });
+      listen("ended", () => { clear(); wantsPlay = false; void updateWindow(true); status(); });
       listen("waiting", waitForBuffer);
-      listen("seeking", () => { clear(); if (wantsPlay) waitForBuffer(); });
-      listen("seeked", () => { if (video.readyState >= 3 || video.paused) { clear(); status(); } });
+      listen("seeking", () => {
+        clear();
+        void updateWindow();
+        if (wantsPlay) waitForBuffer();
+      });
+      listen("seeked", () => {
+        void updateWindow();
+        if (video.readyState >= 3 || video.paused) { clear(); status(); }
+      });
       listen("timeupdate", () => {
         if (Date.now() - lastCheck < 1000) return;
         lastCheck = Date.now();
+        if (!video.paused && Date.now()-heartbeat > 5000) void updateWindow(false);
         status();
       });
       video.preload = wantsPlay ? "auto" : "metadata";
       video.defaultPlaybackRate = speed;
       try {
-        await attach(video, q, at, wantsPlay || at > 0, token, fail);
+        const Hls=await engine(video,q,nativeOnly);
+        if (token.aborted || signal.aborted) return;
+        managed=!!Hls;
+        if (post && q.lookahead) {
+          activeKey=q.url.split("/").at(-1);
+          await updateWindow(!wantsPlay);
+          if (token.aborted || signal.aborted) return;
+        }
+        const attached = attach(video, q, at, wantsPlay || at > 0, token, fail, target,Hls);
+        if (!token.aborted) hls=attached;
       } catch {
         return fail("此浏览器无法播放分段视频，请切换画质或重试");
       }
@@ -265,6 +357,7 @@
         if (signal.aborted) return;
         list = choices(video, reply);
         if (!list.length) throw new Error("media");
+        void subtitles?.discover(reply.subtitles);
         rejected.clear();
         loading = false;
         void switchTo(preferred(list, fixed));
@@ -289,6 +382,17 @@
       } else void switchTo(q);
     }, {signal});
     retry.addEventListener("click", () => { wantsPlay = true; void open(); }, {signal});
+    if (lengthMenu?.addEventListener) {
+      lengthMenu.value=String(target);
+      lengthMenu.addEventListener("change",()=>{
+        const n=Number(lengthMenu.value);
+        if (![60,180,300].includes(n)) return;
+        target=n;
+        try { localStorage.setItem(LENGTH,String(n)); } catch { /* session only */ }
+        if (hls) hls.config.maxBufferLength=hls.config.maxMaxBufferLength=target;
+        void updateWindow();
+      },{signal});
+    }
     void open();
   }
 

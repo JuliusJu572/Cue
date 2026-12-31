@@ -315,6 +315,8 @@ def recognize(files):
         if name.startswith("."):
             continue
         media = {k: f[k] for k in ("fid", "name", "duration", "size", "width", "height")}
+        if f.get("parent"):
+            media["parent"] = f["parent"]
         media["quality"] = quality(f)
         media["folder"] = " / ".join(filter(None, [f.get("root_name"), *path]))
         if f["family"] == "creator":
